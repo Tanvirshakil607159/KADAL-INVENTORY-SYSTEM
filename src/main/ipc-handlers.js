@@ -946,7 +946,8 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle('finance:update', wrapHandler((id, data) => {
-    return FinanceService.update(id, data);
+    const { _bypassApproval, ...clean } = data || {};
+    return FinanceService.update(id, clean);
   }));
 
   ipcMain.handle('finance:delete', wrapHandler((id) => {

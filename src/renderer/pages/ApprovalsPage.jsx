@@ -352,6 +352,9 @@ function PiApprovalDetails({ safeData, renderProperty }) {
     <div className="approval-details-rich">
       <div className="approval-data-grid mb-3">
         {renderProperty('PI Number', safeData.piNumber || 'Draft')}
+        {safeData.oldPiNumber && safeData.oldPiNumber !== safeData.piNumber && renderProperty('Previous PI No', safeData.oldPiNumber)}
+        {safeData.billNumber && renderProperty('Bill Number', safeData.billNumber)}
+        {safeData.oldBillNumber && safeData.oldBillNumber !== safeData.billNumber && renderProperty('Previous Bill No', safeData.oldBillNumber)}
         {renderProperty('Date', safeData.piDate ? new Date(safeData.piDate).toLocaleDateString() : 'Today')}
         {renderProperty('Applicant', safeData.applicantName)}
         {renderProperty('Buyer', safeData.buyer || '-')}
@@ -771,6 +774,7 @@ export default function ApprovalsPage() {
         return <ReissueApprovalDetails safeData={safeData} renderProperty={renderProperty} />;
 
       case 'CREATE_PI':
+      case 'UPDATE_PI':
         return <PiApprovalDetails safeData={safeData} renderProperty={renderProperty} />;
 
       default:
@@ -842,7 +846,7 @@ export default function ApprovalsPage() {
                            req.type === 'CREATE_GATE_PASS' ? 'Gate Pass' :
                            req.type === 'CREATE_ISSUE' ? 'Issue' :
                            req.type === 'REISSUE_ITEM' ? 'Reissue' :
-                           req.type === 'CREATE_PI' ? 'Finance (PI)' : req.type}
+                           req.type === 'CREATE_PI' || req.type === 'UPDATE_PI' ? 'Finance (PI)' : req.type}
                         </span>
                       </td>
                       <td style={{ fontSize: 13 }}>
@@ -855,6 +859,7 @@ export default function ApprovalsPage() {
                         {req.type === 'CREATE_ISSUE' && `New Issue: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
                         {req.type === 'REISSUE_ITEM' && `Reissue for ${req.data?.issueNumber || req.data?.issueId || '-'}: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
                         {req.type === 'CREATE_PI' && `New PI: ${req.data?.piNumber || 'Draft'} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                        {req.type === 'UPDATE_PI' && `Update PI: ${req.data?.piNumber || req.data?.oldPiNumber || 'PI'}${req.data?.oldPiNumber && req.data?.piNumber && req.data.oldPiNumber !== req.data.piNumber ? ` (was ${req.data.oldPiNumber})` : ''}${req.data?.billNumber && req.data.oldBillNumber !== req.data.billNumber ? ` [Bill #: ${req.data.billNumber}]` : ''} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                       </td>
                       <td>
                         <span className={`badge badge-${req.status === 'PENDING' ? 'warning' : req.status === 'APPROVED' ? 'success' : 'danger'}`}>

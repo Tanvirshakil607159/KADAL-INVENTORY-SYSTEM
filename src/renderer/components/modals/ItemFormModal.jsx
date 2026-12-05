@@ -122,8 +122,9 @@ export default function ItemFormModal({ data, onSaved }) {
         ? await window.kadal.items.update(item.id, finalForm)
         : await window.kadal.items.create(finalForm);
       if (res.success && (res.data?.success !== false)) {
-        if (res.data?.pendingApproval) {
-          addToast('success', 'Changes submitted for Admin approval');
+        const isPending = Boolean(res?.pendingApproval || res?.data?.pendingApproval);
+        if (isPending) {
+          addToast('success', item ? 'Item edit submitted for Admin / Super Admin approval' : 'Item submitted for Admin / Super Admin approval');
         } else {
           addToast('success', item ? 'Item updated' : 'Item created');
           if (item) {
@@ -152,6 +153,19 @@ export default function ItemFormModal({ data, onSaved }) {
           </div>
         </div>
         <div className="modal-body">
+          {item && !data.isApprovalEdit && !(user?.roleName === 'Admin' || user?.roleName === 'Super Admin') && (
+            <div style={{
+              background: 'rgba(99, 102, 241, 0.08)',
+              border: '1px solid rgba(99, 102, 241, 0.25)',
+              borderRadius: 6,
+              padding: '10px 14px',
+              marginBottom: 16,
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+            }}>
+              <strong>Approval Required:</strong> Editing an item requires <strong>Admin</strong> or <strong>Super Admin</strong> approval before changes take effect.
+            </div>
+          )}
           {/* SOURCE vs PRODUCTION SELECTOR */}
           <div className="form-group" style={{ marginBottom: 20 }}>
             <label className="form-label" style={{ fontWeight: 600 }}>Item Origin / Nature *</label>

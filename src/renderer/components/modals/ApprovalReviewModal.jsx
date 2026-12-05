@@ -10,7 +10,7 @@ export default function ApprovalReviewModal({ data, onSaved }) {
   const { selectedRequest, renderDataDetail } = data;
   const isMinimized = modal?.isMinimized;
   const isAdmin = user?.roleName === 'Super Admin' || user?.roleName === 'Admin';
-  const isPi = selectedRequest.type === 'CREATE_PI';
+  const isPi = selectedRequest.type === 'CREATE_PI' || selectedRequest.type === 'UPDATE_PI';
   
   const [notes, setNotes] = useState('');
   // PI approval: local copy of request data so admin edits show immediately
@@ -18,7 +18,7 @@ export default function ApprovalReviewModal({ data, onSaved }) {
   const [piTab, setPiTab] = useState('preview');
   const [editingPi, setEditingPi] = useState(false);
   const [savingPi, setSavingPi] = useState(false);
-  const canEditPi = isPi && isAdmin && selectedRequest.status === 'PENDING';
+  const canEditPi = isPi && isAdmin && selectedRequest.status === 'PENDING' && !piData?.isBilled;
 
   const handleSavePi = async (form) => {
     setSavingPi(true);
@@ -79,8 +79,8 @@ export default function ApprovalReviewModal({ data, onSaved }) {
       const res = await window.kadal.approvals.approve(selectedRequest.id, notes);
       if (res.success) {
         addToast('success', 'Request approved');
-        if (selectedRequest?.type === 'UPDATE_ITEM') {
-          window.dispatchEvent(new CustomEvent('kadal:item-updated', { detail: { id: selectedRequest.data?.id } }));
+        if (selectedRequest?.type === 'UPDATE_ITEM' || selectedRequest?.type === 'CREATE_PI' || selectedRequest?.type === 'UPDATE_PI') {
+          window.dispatchEvent(new CustomEvent('kadal:item-updated', { detail: { id: selectedRequest.data?.id || selectedRequest.data?.piId } }));
         }
         if (onSaved) onSaved();
         closeModal();
@@ -139,7 +139,7 @@ export default function ApprovalReviewModal({ data, onSaved }) {
       } else if (selectedRequest.type === 'CREATE_ISSUE' || selectedRequest.type === 'REISSUE_ITEM') {
         if (type === 'pdf') await window.kadal.issues.exportPdf(selectedRequest.entityId);
         else await window.kadal.issues.exportExcel(selectedRequest.entityId);
-      } else if (selectedRequest.type === 'CREATE_PI') {
+      } else if (selectedRequest.type === 'CREATE_PI' || selectedRequest.type === 'UPDATE_PI') {
         if (type === 'pdf') await window.kadal.finance.exportPdf(selectedRequest.entityId);
       }
       addToast('success', 'Report exported successfully');
@@ -152,7 +152,7 @@ export default function ApprovalReviewModal({ data, onSaved }) {
         <div className="modal-header">
           <div className="modal-title flex items-center gap-2">
             <Clock size={18} className="text-warning" />
-            {selectedRequest.status === 'PENDING' ? 'Review Request' : 'Request Details'}: {selectedRequest.type === 'REISSUE_ITEM' ? 'Re-issue Items' : selectedRequest.type === 'CREATE_PI' ? 'Proforma Invoice' : selectedRequest.type.replace(/_/g, ' ')}
+            {selectedRequest.status === 'PENDING' ? 'Review Request' : 'Request Details'}: {selectedRequest.type === 'REISSUE_ITEM' ? 'Re-issue Items' : selectedRequest.type === 'CREATE_PI' ? 'Proforma Invoice' : selectedRequest.type === 'UPDATE_PI' ? 'Update Proforma Invoice' : selectedRequest.type.replace(/_/g, ' ')}
           </div>
           <div className="modal-controls">
             <button className="btn-control btn-minimize" onClick={() => setModalMinimized(!isMinimized)} title={isMinimized ? 'Restore' : 'Minimize'}>{isMinimized ? '+' : '-'}</button>

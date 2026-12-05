@@ -100,6 +100,7 @@ const USER_COLUMNS = 'id, username, full_name, role_id, is_active, last_login, c
 // Payload objects being executed by an approved request (skip the approval check for them only)
 const approvedMovements = new WeakSet();
 const approvedPis = new WeakSet();
+const approvedPiUpdates = new WeakSet();
 const webRequestIds = new Map(); // stock movement requestId -> result (idempotency per browser tab)
 const approvedRequisitions = new WeakSet();
 
@@ -183,9 +184,20 @@ async function createItemWithPolicy(data, { skipApproval = false } = {}) {
 async function updateItemWithPolicy(id, data, { skipApproval = false } = {}) {
   const supabase = getSupabase();
   const user = getWebUser();
-  if (!skipApproval && !isAdminUser(user) && await getSettingValue(supabase, 'require_inventory_approval') === 'true') {
+  if (!skipApproval && !isAdminUser(user)) {
     const { data: existing } = await supabase.from('items').select('*').eq('id', id).maybeSingle();
-    return await queueApproval(supabase, 'UPDATE_ITEM', { id, data, oldData: existing }, user);
+    if (!existing) throw new Error('Item not found');
+    if (!data?.name) throw new Error('Item name is required');
+    const enriched = { ...data };
+    if (enriched.categoryId && !enriched.categoryName) {
+      const { data: cat } = await supabase.from('categories').select('name').eq('id', enriched.categoryId).maybeSingle();
+      if (cat?.name) enriched.categoryName = cat.name;
+    }
+    if (enriched.supplierId && !enriched.supplierName) {
+      const { data: supp } = await supabase.from('suppliers').select('name').eq('id', enriched.supplierId).maybeSingle();
+      if (supp?.name) enriched.supplierName = supp.name;
+    }
+    return await queueApproval(supabase, 'UPDATE_ITEM', { id, data: enriched, oldData: existing }, user);
   }
   return await inventoryApi.items.update(id, data);
 }
@@ -239,7 +251,7 @@ export const webBridge = {
         roleName: user.roles?.name,
         permissions: safeParseJSON(user.custom_permissions || user.roles?.permissions || '{}'),
       };
-      
+
       sessionStorage.setItem('kadal_user', JSON.stringify(currentUser));
       return currentUser;
     }),
@@ -421,7 +433,7 @@ export const webBridge = {
     create: (data) => wrap(() => inventoryApi.categories.create(data)),
     delete: (id) => wrap(() => inventoryApi.categories.delete(id)),
   },
-  
+
   units: {
     getAll: () => wrap(async () => {
       const { data, error } = await getSupabase().from('units').select('*').order('name');
@@ -429,12 +441,12 @@ export const webBridge = {
       return data;
     }),
   },
-  
+
   suppliers: {
     getAll: () => wrap(inventoryApi.suppliers.getAll),
     create: (data) => wrap(() => inventoryApi.suppliers.create(data)),
   },
-  
+
   items: {
     getAll: (filters) => wrap(() => inventoryApi.items.getAll(filters)),
     getById: (id) => wrap(() => inventoryApi.items.getById(id)),
@@ -442,7 +454,12 @@ export const webBridge = {
     update: (id, data) => wrap(() => updateItemWithPolicy(id, data)),
     delete: (id) => wrap(() => inventoryApi.items.delete(id)),
     getNextCode: () => wrap(inventoryApi.items.getNextCode),
-    updateTier: (tierId, data) => wrap(() => inventoryApi.items.updateTier(tierId, data)),
+    updateTier: (tierId, data) => wrap(async () => {
+      if (!isAdminUser(getWebUser())) {
+        throw new Error('Only Admin or Super Admin can directly edit stock-in price tiers.');
+      }
+      return await inventoryApi.items.updateTier(tierId, data);
+    }),
     reconcileStock: (itemId) => wrap(async () => {
       const parsedId = Number(itemId);
       if (!parsedId) return { success: false, error: 'Invalid item ID' };
@@ -492,7 +509,7 @@ export const webBridge = {
       if (user?.id) dupQuery = dupQuery.eq('created_by', user.id);
       if (data.reference) dupQuery = dupQuery.eq('reference', data.reference);
       const { data: duplicates } = data.requestId ? { data: [] } : await dupQuery;
-        
+
       if (duplicates && duplicates.length > 0) {
         console.warn('[WebBridge] Duplicate transaction blocked for item', data.itemId);
         return { success: true, stockAfter: duplicates[0].stock_after, duplicatePrevented: true };
@@ -536,7 +553,7 @@ export const webBridge = {
               conversion_rate: convRate
             }]);
           }
-        } catch (e) {}
+        } catch (e) { }
       } else if (data.type === 'OUT') {
         stockAfter = stockBefore - data.quantity;
         if (stockAfter < 0) {
@@ -563,7 +580,7 @@ export const webBridge = {
               }
             }
           }
-        } catch (e) {}
+        } catch (e) { }
       } else if (data.type === 'ADJUSTMENT') {
         stockAfter = data.quantity;
       } else {
@@ -649,7 +666,7 @@ export const webBridge = {
     cancel: (id, reason) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      
+
       const { data: challan, error: cErr } = await supabase.from('challans').select('*, items:challan_items(*)').eq('id', id).single();
       if (cErr) throw cErr;
       if (challan.status === 'CANCELLED') throw new Error('Already cancelled');
@@ -671,7 +688,8 @@ export const webBridge = {
         if (dbItem) {
           const stockBefore = dbItem.current_stock || 0;
           const stockAfter = stockBefore + item.quantity;
-          await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+          await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+
           try { await syncTiersToStock(supabase, item.item_id); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
           await supabase.from('stock_transactions').insert([{
@@ -704,7 +722,7 @@ export const webBridge = {
     delete: (id) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      
+
       const { data: challan, error: cErr } = await supabase.from('challans').select('*, items:challan_items(*)').eq('id', id).single();
       if (cErr) throw cErr;
 
@@ -717,7 +735,8 @@ export const webBridge = {
           if (dbItem) {
             const stockBefore = dbItem.current_stock || 0;
             const stockAfter = stockBefore + item.quantity;
-            await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+            await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+
             try { await syncTiersToStock(supabase, item.item_id); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
             await supabase.from('stock_transactions').insert([{
@@ -761,7 +780,7 @@ export const webBridge = {
       const parsedPiId = Number(piId);
       if (!parsedChallanId || !parsedPiId) throw new Error('Invalid challanId or piId');
       const supabase = getSupabase();
-      
+
       const { data: pi, error: pErr } = await supabase.from('proforma_invoices').select('*, items:proforma_invoice_items(*)').eq('id', parsedPiId).single();
       if (pErr || !pi) throw new Error(`PI #${parsedPiId} not found`);
 
@@ -951,7 +970,7 @@ export const webBridge = {
         .select('code')
         .like('code', 'WH-%');
       if (error) throw error;
-      
+
       const codes = (data || []).map(w => w.code);
       let maxSeq = 0;
       codes.forEach(code => {
@@ -1014,7 +1033,7 @@ export const webBridge = {
         .from('items')
         .select('*, categories(name)')
         .eq('is_active', true);
-      
+
       if (filters.categoryId) query = query.eq('category_id', filters.categoryId);
       if (filters.supplierId) query = query.eq('supplier_id', filters.supplierId);
       if (filters.buyerName) query = query.eq('buyer_name', filters.buyerName);
@@ -1065,7 +1084,7 @@ export const webBridge = {
           });
           tiersCalculated = true;
         }
-      } catch (e) {}
+      } catch (e) { }
 
       if (!tiersCalculated) {
         items?.forEach(i => {
@@ -1253,7 +1272,7 @@ export const webBridge = {
     create: (data) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      
+
       const { data: prod, error: pErr } = await supabase.from('factory_production').insert([{
         issue_id: data.issueId,
         product_item_id: data.productItemId,
@@ -1274,7 +1293,8 @@ export const webBridge = {
       const { data: itemRow } = await supabase.from('items').select('current_stock').eq('id', data.productItemId).single();
       const stockBefore = itemRow?.current_stock || 0;
       const stockAfter = stockBefore + Number(data.productionQuantity);
-      await supabase.from('items').update({ current_stock: stockAfter }).eq('id', data.productItemId);
+      await supabase.from('items').update({ current_stock: stockAfter }).eq('id', data.productItemId);
+
       try { await syncTiersToStock(supabase, data.productItemId); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
       const userRaw = sessionStorage.getItem('kadal_user');
@@ -1296,7 +1316,7 @@ export const webBridge = {
     createBatch: (data) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      
+
       const { issueId, producedProducts, items, remarks, createdBy } = data;
       const consumedItemsStr = JSON.stringify(items || []);
       const OneMinuteAgo = new Date(Date.now() - 60000).toISOString();
@@ -1304,14 +1324,14 @@ export const webBridge = {
 
       for (let i = 0; i < (producedProducts || []).length; i++) {
         const p = producedProducts[i];
-        
+
         const { data: duplicates } = await supabase.from('factory_production')
           .select('id')
           .eq('issue_id', issueId)
           .eq('product_item_id', p.productItemId)
           .eq('production_quantity', p.productionQuantity)
           .gte('created_at', OneMinuteAgo);
-          
+
         if (duplicates && duplicates.length > 0) {
           if (i === 0) firstProdId = duplicates[0].id;
           continue;
@@ -1335,7 +1355,8 @@ export const webBridge = {
           if (iErr) throw iErr;
           const stockBefore = itemRow?.current_stock || 0;
           const stockAfter = stockBefore + Number(p.productionQuantity);
-          await supabase.from('items').update({ current_stock: stockAfter, updated_at: new Date().toISOString() }).eq('id', p.productItemId);
+          await supabase.from('items').update({ current_stock: stockAfter, updated_at: new Date().toISOString() }).eq('id', p.productItemId);
+
           try { await syncTiersToStock(supabase, p.productItemId); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
           await supabase.from('stock_transactions').insert([{
@@ -1354,28 +1375,28 @@ export const webBridge = {
       for (const item of (items || [])) {
         const { data: issueItem, error: fErr } = await supabase.from('issue_items').select('item_id, consumed_quantity, returned_quantity, damage_quantity').eq('id', item.issueItemId).single();
         if (fErr) throw fErr;
-        
+
         const newConsumed = (issueItem?.consumed_quantity || 0) + Number(item.consumedQty);
         const newWastage = (issueItem?.damage_quantity || 0) + Number(item.wastageQty || 0);
         const newReturned = (issueItem?.returned_quantity || 0) + Number(item.returnQty || 0);
-        
-        await supabase.from('issue_items').update({ 
+
+        await supabase.from('issue_items').update({
           consumed_quantity: newConsumed,
           damage_quantity: newWastage,
-          returned_quantity: newReturned 
+          returned_quantity: newReturned
         }).eq('id', item.issueItemId);
 
         const retQty = Number(item.returnQty || 0);
         if (retQty > 0) {
           const { data: rawItem, error: riErr } = await supabase.from('items').select('current_stock').eq('id', issueItem.item_id).single();
           if (riErr) throw riErr;
-          
+
           const stockBefore = rawItem?.current_stock || 0;
           const stockAfter = stockBefore + retQty;
-          
-          await supabase.from('items').update({ 
-            current_stock: stockAfter, 
-            updated_at: new Date().toISOString() 
+
+          await supabase.from('items').update({
+            current_stock: stockAfter,
+            updated_at: new Date().toISOString()
           }).eq('id', issueItem.item_id);
           try { await syncTiersToStock(supabase, issueItem.item_id); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
@@ -1404,7 +1425,8 @@ export const webBridge = {
       const { data: itemRow } = await supabase.from('items').select('current_stock').eq('id', prod.product_item_id).single();
       const stockBefore = itemRow?.current_stock || 0;
       const stockAfter = Math.max(0, stockBefore - Number(prod.production_quantity));
-      await supabase.from('items').update({ current_stock: stockAfter }).eq('id', prod.product_item_id);
+      await supabase.from('items').update({ current_stock: stockAfter }).eq('id', prod.product_item_id);
+
       try { await syncTiersToStock(supabase, prod.product_item_id); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
 
       const userRaw = sessionStorage.getItem('kadal_user');
@@ -1516,15 +1538,15 @@ export const webBridge = {
       let req;
       for (let attempt = 0; ; attempt++) {
         const ins = await supabase.from('requisitions').insert([{
-        requisition_no: requisitionNo,
-        recipient_id: data.recipientId || null,
-        requester_name: data.requesterName || null,
-        department: data.department || null,
-        purpose: data.purpose || null,
-        notes: data.notes || null,
-        status: 'PENDING',
-        requisition_date: data.requisitionDate || new Date().toISOString(),
-        created_by: (isApprovedRun && data.createdBy) || user?.id,
+          requisition_no: requisitionNo,
+          recipient_id: data.recipientId || null,
+          requester_name: data.requesterName || null,
+          department: data.department || null,
+          purpose: data.purpose || null,
+          notes: data.notes || null,
+          status: 'PENDING',
+          requisition_date: data.requisitionDate || new Date().toISOString(),
+          created_by: (isApprovedRun && data.createdBy) || user?.id,
         }]).select().single();
         if (!ins.error) { req = ins.data; break; }
         const duplicate = ins.error.code === '23505' || /duplicate|unique/i.test(ins.error.message || '');
@@ -1610,7 +1632,8 @@ export const webBridge = {
         const { data: freshItem } = await supabase.from('items').select('current_stock').eq('id', item.item_id).single();
         const stockBefore = freshItem?.current_stock || 0;
         const stockAfter = stockBefore - item.fulfillQty;
-        await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+        await supabase.from('items').update({ current_stock: stockAfter }).eq('id', item.item_id);
+
         try { await syncTiersToStock(supabase, item.item_id); } catch (e) { console.warn('[Web] tier sync failed', e?.message); }
         await supabase.from('stock_transactions').insert([{
           item_id: item.item_id,
@@ -1728,7 +1751,7 @@ export const webBridge = {
       if (error) throw error;
       return (data || []).map(a => {
         let parsedData = a.data;
-        try { if (typeof a.data === 'string') parsedData = JSON.parse(a.data); } catch (e) {}
+        try { if (typeof a.data === 'string') parsedData = JSON.parse(a.data); } catch (e) { }
         return {
           ...a,
           requester_name: a.users?.full_name,
@@ -1744,7 +1767,7 @@ export const webBridge = {
       const { data, error } = await supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').eq('id', id).single();
       if (error) throw error;
       let parsedData = data.data;
-      try { if (typeof data.data === 'string') parsedData = JSON.parse(data.data); } catch (e) {}
+      try { if (typeof data.data === 'string') parsedData = JSON.parse(data.data); } catch (e) { }
       return {
         ...data,
         requester_name: data.users?.full_name,
@@ -1775,6 +1798,16 @@ export const webBridge = {
           result = unwrap(await webBridge.finance.create(payload));
           break;
         }
+        case 'UPDATE_PI': {
+          if (!isAdminUser(getWebUser())) {
+            throw new Error('Only Admin or Super Admin can approve Proforma Invoice edit requests.');
+          }
+          const targetPiId = payload.piId || payload.id;
+          if (!targetPiId) throw new Error('Target Proforma Invoice ID missing in approval request');
+          approvedPiUpdates.add(payload);
+          result = unwrap(await webBridge.finance.update(targetPiId, payload));
+          break;
+        }
         case 'CREATE_CHALLAN':
           result = await createChallanWithPolicy(payload, { skipApproval: true });
           break;
@@ -1794,6 +1827,9 @@ export const webBridge = {
           break;
         }
         case 'UPDATE_ITEM':
+          if (!isAdminUser(getWebUser())) {
+            throw new Error('Only Admin or Super Admin can approve Item edit requests.');
+          }
           await updateItemWithPolicy(payload.id, payload.data, { skipApproval: true });
           result = { id: payload.id };
           break;
@@ -1818,8 +1854,8 @@ export const webBridge = {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
       const { data: req } = await supabase.from('approvals').select('type').eq('id', id).maybeSingle();
-      if (req?.type === 'CREATE_PI' && !isAdminUser(getWebUser())) {
-        throw new Error('Only Admin or Super Admin can reject Proforma Invoice requests.');
+      if ((req?.type === 'CREATE_PI' || req?.type === 'UPDATE_PI' || req?.type === 'UPDATE_ITEM') && !isAdminUser(getWebUser())) {
+        throw new Error('Only Admin or Super Admin can reject this request.');
       }
       const { error } = await supabase.from('approvals').update({
         status: 'REJECTED',
@@ -2095,36 +2131,128 @@ export const webBridge = {
     update: (id, data) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Database not connected');
+      const currentUser = getWebUser();
+      if (!currentUser?.id) throw new Error('Session expired or user not found. Please log in again.');
+
+      const oldRes = await webBridge.finance.getById(id);
+      const old = oldRes?.success ? oldRes.data : oldRes;
+      if (!old) throw new Error('Proforma Invoice not found');
+
+      const isApprovedExecution = approvedPiUpdates.has(data);
+      const targetInput = (isApprovedExecution && data.isMetaOnlyEdit && data.updateFields)
+        ? { ...data.updateFields }
+        : { ...data };
+
+      // Full content edits (line items) are not allowed once a PI is billed
+      if (Array.isArray(targetInput.items) && (old.status === 'BILLED' || old.bill_number)) {
+        throw new Error('This Proforma Invoice is already transferred to a Commercial Bill and cannot be edited.');
+      }
+
+      if (targetInput.piNumber !== undefined) {
+        const newNum = String(targetInput.piNumber || '').trim();
+        if (!newNum) throw new Error('Proforma Invoice Number cannot be empty');
+        if (newNum !== old.pi_number) {
+          const { data: clash } = await supabase
+            .from('proforma_invoices')
+            .select('id')
+            .eq('pi_number', newNum)
+            .neq('id', id)
+            .maybeSingle();
+          if (clash) {
+            throw new Error(`PI Number "${newNum}" is already used by another Proforma Invoice`);
+          }
+        }
+        targetInput.piNumber = newNum;
+      }
+
+      if (targetInput.billNumber !== undefined) {
+        const newBillNum = String(targetInput.billNumber || '').trim();
+        if (!newBillNum) throw new Error('Commercial Bill Number cannot be empty');
+        targetInput.billNumber = newBillNum;
+      }
+
+      if (!isAdminUser(currentUser) && !isApprovedExecution) {
+        const isMetaOnlyEdit = !Array.isArray(targetInput.items);
+        const approvalPayload = {
+          piId: id,
+          oldPiNumber: old.pi_number,
+          oldBillNumber: old.bill_number || null,
+          isBilled: Boolean(old.status === 'BILLED' || old.bill_number),
+          isMetaOnlyEdit,
+          updateFields: isMetaOnlyEdit ? targetInput : undefined,
+          piNumber: targetInput.piNumber !== undefined ? targetInput.piNumber : old.pi_number,
+          billNumber: targetInput.billNumber !== undefined ? targetInput.billNumber : (old.bill_number || undefined),
+          piDate: targetInput.piDate !== undefined ? targetInput.piDate : old.pi_date,
+          billDate: targetInput.billDate !== undefined ? targetInput.billDate : (old.bill_date || undefined),
+          recipientId: targetInput.recipientId !== undefined ? targetInput.recipientId : old.recipient_id,
+          applicantName: targetInput.applicantName !== undefined ? targetInput.applicantName : old.applicant_name,
+          applicantAddress: targetInput.applicantAddress !== undefined ? targetInput.applicantAddress : old.applicant_address,
+          beneficiaryName: targetInput.beneficiaryName !== undefined ? targetInput.beneficiaryName : old.beneficiary_name,
+          beneficiaryAddress: targetInput.beneficiaryAddress !== undefined ? targetInput.beneficiaryAddress : old.beneficiary_address,
+          beneficiaryBin: targetInput.beneficiaryBin !== undefined ? targetInput.beneficiaryBin : old.beneficiary_bin,
+          bankDetails: targetInput.bankDetails !== undefined ? targetInput.bankDetails : old.bank_details,
+          buyer: targetInput.buyer !== undefined ? targetInput.buyer : old.buyer,
+          purchaseNumber: targetInput.purchaseNumber !== undefined ? targetInput.purchaseNumber : (targetInput.purchaseNo !== undefined ? targetInput.purchaseNo : (old.purchase_no || '')),
+          purchaseNo: targetInput.purchaseNo !== undefined ? targetInput.purchaseNo : (targetInput.purchaseNumber !== undefined ? targetInput.purchaseNumber : (old.purchase_no || '')),
+          currency: targetInput.currency !== undefined ? targetInput.currency : (old.currency || 'USD'),
+          currencySymbol: targetInput.currencySymbol !== undefined ? targetInput.currencySymbol : (old.currency_symbol || '$'),
+          totalQuantity: targetInput.totalQuantity !== undefined ? Number(targetInput.totalQuantity) : Number(old.total_quantity || 0),
+          totalAmount: targetInput.totalAmount !== undefined ? Number(targetInput.totalAmount) : Number(old.total_amount || 0),
+          amountInWords: targetInput.amountInWords !== undefined ? targetInput.amountInWords : (old.amount_in_words || ''),
+          netWeight: targetInput.netWeight !== undefined ? targetInput.netWeight : (old.net_weight || ''),
+          grossWeight: targetInput.grossWeight !== undefined ? targetInput.grossWeight : (old.gross_weight || ''),
+          termsConditions: targetInput.termsConditions !== undefined ? targetInput.termsConditions : (old.terms_conditions || ''),
+          notes: targetInput.notes !== undefined ? targetInput.notes : (old.notes || null),
+          items: Array.isArray(targetInput.items) ? targetInput.items : (old.items || []),
+          requesterName: currentUser.fullName || currentUser.full_name || currentUser.username || 'User',
+        };
+
+        const { data: insertedApproval, error: appErr } = await supabase.from('approvals').insert([{
+          type: 'UPDATE_PI',
+          data: JSON.stringify(approvalPayload),
+          requested_by: currentUser.id || null,
+          status: 'PENDING'
+        }]).select().single();
+        if (appErr) throw appErr;
+
+        return {
+          success: true,
+          pendingApproval: true,
+          requestId: insertedApproval.id,
+          piNumber: approvalPayload.piNumber
+        };
+      }
+
       const updateData = {};
-      if (data.piNumber !== undefined) updateData.pi_number = data.piNumber;
-      if (data.billNumber !== undefined) updateData.bill_number = data.billNumber;
-      if (data.piDate !== undefined) updateData.pi_date = data.piDate;
-      if (data.billDate !== undefined) updateData.bill_date = data.billDate;
-      if (data.recipientId !== undefined) updateData.recipient_id = data.recipientId;
-      if (data.applicantName !== undefined) updateData.applicant_name = data.applicantName;
-      if (data.applicantAddress !== undefined) updateData.applicant_address = data.applicantAddress;
-      if (data.beneficiaryName !== undefined) updateData.beneficiary_name = data.beneficiaryName;
-      if (data.beneficiaryAddress !== undefined) updateData.beneficiary_address = data.beneficiaryAddress;
-      if (data.beneficiaryBin !== undefined) updateData.beneficiary_bin = data.beneficiaryBin;
-      if (data.bankDetails !== undefined) updateData.bank_details = data.bankDetails;
-      if (data.buyer !== undefined) updateData.buyer = data.buyer;
-      if (data.currency !== undefined) updateData.currency = data.currency;
-      if (data.currencySymbol !== undefined) updateData.currency_symbol = data.currencySymbol;
-      if (data.netWeight !== undefined) updateData.net_weight = data.netWeight;
-      if (data.grossWeight !== undefined) updateData.gross_weight = data.grossWeight;
-      if (data.termsConditions !== undefined) updateData.terms_conditions = data.termsConditions;
-      if (data.status !== undefined) updateData.status = data.status;
-      if (data.notes !== undefined) updateData.notes = data.notes;
-      if (data.challanNumbers !== undefined) updateData.challan_numbers = data.challanNumbers;
-      if (data.totalAmount !== undefined) updateData.total_amount = Number(data.totalAmount);
-      if (data.totalQuantity !== undefined) updateData.total_quantity = Number(data.totalQuantity);
-      if (data.amountInWords !== undefined) updateData.amount_in_words = data.amountInWords;
+      if (targetInput.piNumber !== undefined) updateData.pi_number = targetInput.piNumber;
+      if (targetInput.billNumber !== undefined) updateData.bill_number = targetInput.billNumber;
+      if (targetInput.piDate !== undefined) updateData.pi_date = targetInput.piDate;
+      if (targetInput.billDate !== undefined) updateData.bill_date = targetInput.billDate;
+      if (targetInput.recipientId !== undefined) updateData.recipient_id = targetInput.recipientId;
+      if (targetInput.applicantName !== undefined) updateData.applicant_name = targetInput.applicantName;
+      if (targetInput.applicantAddress !== undefined) updateData.applicant_address = targetInput.applicantAddress;
+      if (targetInput.beneficiaryName !== undefined) updateData.beneficiary_name = targetInput.beneficiaryName;
+      if (targetInput.beneficiaryAddress !== undefined) updateData.beneficiary_address = targetInput.beneficiaryAddress;
+      if (targetInput.beneficiaryBin !== undefined) updateData.beneficiary_bin = targetInput.beneficiaryBin;
+      if (targetInput.bankDetails !== undefined) updateData.bank_details = targetInput.bankDetails;
+      if (targetInput.buyer !== undefined) updateData.buyer = targetInput.buyer;
+      if (targetInput.currency !== undefined) updateData.currency = targetInput.currency;
+      if (targetInput.currencySymbol !== undefined) updateData.currency_symbol = targetInput.currencySymbol;
+      if (targetInput.netWeight !== undefined) updateData.net_weight = targetInput.netWeight;
+      if (targetInput.grossWeight !== undefined) updateData.gross_weight = targetInput.grossWeight;
+      if (targetInput.termsConditions !== undefined) updateData.terms_conditions = targetInput.termsConditions;
+      if (targetInput.status !== undefined) updateData.status = targetInput.status;
+      if (targetInput.notes !== undefined) updateData.notes = targetInput.notes;
+      if (targetInput.challanNumbers !== undefined) updateData.challan_numbers = targetInput.challanNumbers;
+      if (targetInput.totalAmount !== undefined) updateData.total_amount = Number(targetInput.totalAmount);
+      if (targetInput.totalQuantity !== undefined) updateData.total_quantity = Number(targetInput.totalQuantity);
+      if (targetInput.amountInWords !== undefined) updateData.amount_in_words = targetInput.amountInWords;
       updateData.updated_at = new Date().toISOString();
 
       const { error } = await supabase.from('proforma_invoices').update(updateData).eq('id', id);
       if (error) throw error;
 
-      if (Array.isArray(data.items)) {
+      if (Array.isArray(targetInput.items)) {
         const { data: existingRows, error: exErr } = await supabase
           .from('proforma_invoice_items').select('id').eq('pi_id', id);
         if (exErr) throw exErr;
@@ -2132,7 +2260,7 @@ export const webBridge = {
         const keptIds = new Set();
         const newRows = [];
 
-        for (const [idx, it] of data.items.entries()) {
+        for (const [idx, it] of targetInput.items.entries()) {
           const desc = it.itemDescription || it.item_description || it.item_name || it.name || '';
           const { combined } = formatBridgePoStyle(it);
           const rate = Number(it.unitPrice !== undefined ? it.unitPrice : it.unit_price) || 0;
@@ -2171,7 +2299,7 @@ export const webBridge = {
         }
       }
 
-      return true;
+      return { success: true, id, piNumber: targetInput.piNumber || old.pi_number };
     }),
 
     delete: (id) => wrap(async () => {
@@ -2244,20 +2372,20 @@ export const webBridge = {
     resetAll: () => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return true; // Only cloud needs this manual web-bridge reset, local DB not supported via web-bridge
-      
+
       // Delete all PI items
       await supabase.from('proforma_invoice_items').delete().neq('id', 0);
-      
+
       // Unlink challans
       await supabase.from('challans').update({ pi_id: null }).neq('id', 0);
       await supabase.from('challan_items').update({ pi_item_id: null }).neq('id', 0);
-      
+
       // Delete all PIs
       await supabase.from('proforma_invoices').delete().neq('id', 0);
-      
+
       // Reset sequences
       await supabase.from('settings').delete().or('key.ilike.seq:pi:%,key.ilike.seq:bill:%');
-      
+
       return true;
     }),
 
@@ -2294,7 +2422,7 @@ export const webBridge = {
           const val = parseInt(sRow.value, 10);
           if (!isNaN(val) && val > tracked) tracked = val;
         }
-      } catch (e) {}
+      } catch (e) { }
 
       let nextSeq = Math.max(maxSeq, tracked) + 1;
 
@@ -2317,7 +2445,7 @@ export const webBridge = {
           value: nextSeq.toString(),
           updated_at: new Date().toISOString()
         });
-      } catch (e) {}
+      } catch (e) { }
 
       return `${prefix}/KADAL/${year}/${nextSeq}`;
     }),
@@ -2358,7 +2486,7 @@ export const webBridge = {
           const val = parseInt(sRow.value, 10);
           if (!isNaN(val) && val > tracked) tracked = val;
         }
-      } catch (e) {}
+      } catch (e) { }
 
       let nextSeq = Math.max(maxSeq, tracked) + 1;
 
@@ -2379,7 +2507,7 @@ export const webBridge = {
           value: nextSeq.toString(),
           updated_at: new Date().toISOString()
         });
-      } catch (e) {}
+      } catch (e) { }
 
       return `KA/${prefix}/KADAL/${year}/${nextSeq}`;
     }),
@@ -2393,7 +2521,7 @@ export const webBridge = {
         try {
           const ids = typeof row.challan_ids === 'string' ? JSON.parse(row.challan_ids) : row.challan_ids;
           if (Array.isArray(ids)) ids.forEach(id => used.add(Number(id)));
-        } catch (e) {}
+        } catch (e) { }
       });
       return Array.from(used);
     }),
@@ -2503,8 +2631,8 @@ export const webBridge = {
   // Update (Mocked for web)
   update: {
     check: () => wrap(async () => { console.log('Update check mocked in web'); return true; }),
-    onDownloadProgress: () => () => {},
-    onUpdateAvailable: () => () => {},
-    onUpdateError: () => () => {},
+    onDownloadProgress: () => () => { },
+    onUpdateAvailable: () => () => { },
+    onUpdateError: () => () => { },
   }
 };

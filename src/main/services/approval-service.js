@@ -36,9 +36,16 @@ const ApprovalService = {
         case 'PENDING_ITEM': // Merchandiser creates item, inventory approves -> goes to Admin Approval
           result = await this.createRequest('CREATE_ITEM', data);
           break;
-        case 'UPDATE_ITEM':
+        case 'UPDATE_ITEM': {
+          const approver = await AuthService.getCurrentUser();
+          const role = approver?.roleName || approver?.role_name || '';
+          if (role !== 'Admin' && role !== 'Super Admin') {
+            throw new Error('Only Admin or Super Admin can approve Item edit requests.');
+          }
           result = await InventoryService._executeUpdate(data.id, data.data);
+          result = { ...result, id: data.id };
           break;
+        }
         case 'STOCK_MOVEMENT':
           result = await InventoryService._executeStockMovement(data);
           break;
@@ -72,6 +79,18 @@ const ApprovalService = {
           result = await FinanceService._executeCreate(data);
           break;
         }
+        case 'UPDATE_PI': {
+          const approver = await AuthService.getCurrentUser();
+          const role = approver?.roleName || approver?.role_name || '';
+          if (role !== 'Admin' && role !== 'Super Admin') {
+            throw new Error('Only Admin or Super Admin can approve Proforma Invoice edit requests.');
+          }
+          const FinanceService = require('./finance-service');
+          const targetPiId = data.piId || data.id;
+          if (!targetPiId) throw new Error('Target Proforma Invoice ID missing in approval request');
+          result = await FinanceService._executeUpdate(targetPiId, data);
+          break;
+        }
         default:
           throw new Error('Unknown approval type: ' + request.type);
       }
@@ -98,10 +117,10 @@ const ApprovalService = {
     const data = typeof request.data === 'string' ? JSON.parse(request.data) : request.data;
     const user = await AuthService.getCurrentUser();
 
-    if (request.type === 'CREATE_PI') {
+    if (request.type === 'CREATE_PI' || request.type === 'UPDATE_PI' || request.type === 'UPDATE_ITEM') {
       const role = user?.roleName || user?.role_name || '';
       if (role !== 'Admin' && role !== 'Super Admin') {
-        throw new Error('Only Admin or Super Admin can reject Proforma Invoice requests.');
+        throw new Error('Only Admin or Super Admin can reject this request.');
       }
     }
 

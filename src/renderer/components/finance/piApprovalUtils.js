@@ -209,6 +209,8 @@ export const buildApprovalPayload = (form, originalRaw) => {
 
   return {
     ...original,
+    isMetaOnlyEdit: false,
+    updateFields: undefined,
     piNumber: form.piNumber.trim(),
     piDate: form.piDate || original.piDate,
     applicantName: form.applicantName.trim(),

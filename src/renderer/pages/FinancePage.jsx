@@ -224,9 +224,9 @@ export default function FinancePage() {
       else if (Array.isArray(finRes)) setRecords(finRes);
 
       if (approvalsRes?.success && Array.isArray(approvalsRes.data)) {
-        setPendingPiApprovalsCount(approvalsRes.data.filter(a => a.type === 'CREATE_PI').length);
+        setPendingPiApprovalsCount(approvalsRes.data.filter(a => a.type === 'CREATE_PI' || a.type === 'UPDATE_PI').length);
       } else if (Array.isArray(approvalsRes)) {
-        setPendingPiApprovalsCount(approvalsRes.filter(a => a.type === 'CREATE_PI').length);
+        setPendingPiApprovalsCount(approvalsRes.filter(a => a.type === 'CREATE_PI' || a.type === 'UPDATE_PI').length);
       }
 
       const dv = dvRes?.success ? (dvRes.data || {}) : (dvRes || {});
@@ -477,10 +477,12 @@ export default function FinancePage() {
 
       const res = await window.kadal.finance.create(payload);
       if (res?.success) {
-        if (res.pendingApproval) {
-          addToast('success', `Proforma Invoice ${res.piNumber || piNumber} submitted for Admin approval!`);
+        const isPending = Boolean(res.pendingApproval || res.data?.pendingApproval);
+        const targetPiNo = res.piNumber || res.data?.piNumber || piNumber;
+        if (isPending) {
+          addToast('success', `Proforma Invoice ${targetPiNo} submitted for Admin / Super Admin approval!`);
         } else {
-          addToast('success', `Proforma Invoice ${res.piNumber || piNumber} created successfully!`);
+          addToast('success', `Proforma Invoice ${targetPiNo} created successfully!`);
         }
         // Reset form
         setPiItems([]);
@@ -598,7 +600,12 @@ export default function FinancePage() {
         piNumber: editPiNumberValue.trim()
       });
       if (res?.success) {
-        addToast('success', `PI Number updated to "${editPiNumberValue.trim()}"`);
+        const isPending = Boolean(res?.pendingApproval || res?.data?.pendingApproval);
+        if (isPending) {
+          addToast('success', `PI Number change to "${editPiNumberValue.trim()}" submitted for Admin / Super Admin approval`);
+        } else {
+          addToast('success', `PI Number updated to "${editPiNumberValue.trim()}"`);
+        }
         setEditPiModal(null);
         await loadInitialData();
       } else {
@@ -623,7 +630,12 @@ export default function FinancePage() {
         billNumber: editBillNumberValue.trim()
       });
       if (res?.success) {
-        addToast('success', `Commercial Bill Number updated to "${editBillNumberValue.trim()}"`);
+        const isPending = Boolean(res?.pendingApproval || res?.data?.pendingApproval);
+        if (isPending) {
+          addToast('success', `Commercial Bill Number change to "${editBillNumberValue.trim()}" submitted for Admin / Super Admin approval`);
+        } else {
+          addToast('success', `Commercial Bill Number updated to "${editBillNumberValue.trim()}"`);
+        }
         setEditBillModal(null);
         await loadInitialData();
       } else {
@@ -2282,6 +2294,11 @@ export default function FinancePage() {
               </button>
             </div>
             <div style={{ padding: 20 }}>
+              {!isAdmin && (
+                <div style={{ background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.25)', borderRadius: 6, padding: '8px 12px', marginBottom: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Requires <strong>Admin</strong> or <strong>Super Admin</strong> approval before taking effect.
+                </div>
+              )}
               <p style={{ margin: '0 0 12px 0', fontSize: 12, color: 'var(--text-muted)' }}>
                 Applicant: <strong>{editPiModal.applicant_name}</strong>
               </p>
@@ -2302,7 +2319,7 @@ export default function FinancePage() {
                   Cancel
                 </button>
                 <button className="btn btn-primary btn-sm" onClick={handleSaveEditPiNumber} disabled={savingEditPi || !editPiNumberValue.trim()}>
-                  {savingEditPi ? 'Saving...' : 'Update PI Number'}
+                  {savingEditPi ? 'Saving...' : (isAdmin ? 'Update PI Number' : 'Submit for Approval')}
                 </button>
               </div>
             </div>
@@ -2332,6 +2349,11 @@ export default function FinancePage() {
               </button>
             </div>
             <div style={{ padding: 20 }}>
+              {!isAdmin && (
+                <div style={{ background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.25)', borderRadius: 6, padding: '8px 12px', marginBottom: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Requires <strong>Admin</strong> or <strong>Super Admin</strong> approval before taking effect.
+                </div>
+              )}
               <p style={{ margin: '0 0 12px 0', fontSize: 12, color: 'var(--text-muted)' }}>
                 Applicant: <strong>{editBillModal.applicant_name}</strong>
               </p>
@@ -2352,7 +2374,7 @@ export default function FinancePage() {
                   Cancel
                 </button>
                 <button className="btn btn-primary btn-sm" onClick={handleSaveEditBillNumber} disabled={savingEditBill || !editBillNumberValue.trim()}>
-                  {savingEditBill ? 'Saving...' : 'Update Bill Number'}
+                  {savingEditBill ? 'Saving...' : (isAdmin ? 'Update Bill Number' : 'Submit for Approval')}
                 </button>
               </div>
             </div>

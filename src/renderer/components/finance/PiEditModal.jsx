@@ -16,7 +16,8 @@ import { buildPrintPi, toEditForm, buildApprovalPayload, buildPiUpdatePayload } 
  *  - onSaved(): called after a successful save (parent reloads data)
  */
 export default function PiEditModal({ pi: rawPi, existingPiNumbers, orderNumbers, purchaseNumbers, onClose, onSaved }) {
-  const { addToast } = useStore();
+  const { addToast, user } = useStore();
+  const isAdmin = user?.roleName === 'Admin' || user?.roleName === 'Super Admin';
   const [tab, setTab] = useState('edit');
   const [saving, setSaving] = useState(false);
   const [fetchedPi, setFetchedPi] = useState(null);
@@ -76,7 +77,13 @@ export default function PiEditModal({ pi: rawPi, existingPiNumbers, orderNumbers
       const payload = buildPiUpdatePayload(form, pi);
       const res = await window.kadal.finance.update(pi.id, payload);
       if (res?.success) {
-        addToast('success', `Proforma Invoice ${newNumber} updated`);
+        const isPending = Boolean(res?.pendingApproval || res?.data?.pendingApproval);
+        if (isPending) {
+          addToast('success', `Proforma Invoice ${newNumber} edit submitted for Admin / Super Admin approval`);
+        } else {
+          addToast('success', `Proforma Invoice ${newNumber} updated`);
+          window.dispatchEvent(new CustomEvent('kadal:item-updated', { detail: { piId: pi.id } }));
+        }
         if (onSaved) await onSaved();
         onClose();
       } else {
@@ -192,7 +199,9 @@ export default function PiEditModal({ pi: rawPi, existingPiNumbers, orderNumbers
               onFormChange={handleFormChange}
               orderNumbers={orderNumbers}
               purchaseNumbers={purchaseNumbers}
-              notice="Editing a saved Proforma Invoice. Changes apply immediately upon clicking Save Changes. Switch to PDF Preview to verify before saving."
+              notice={isAdmin
+                ? 'Editing a saved Proforma Invoice. Changes apply immediately upon clicking Save Changes. Switch to PDF Preview to verify before saving.'
+                : 'Editing a saved Proforma Invoice. Your changes require Admin or Super Admin approval before taking effect. Switch to PDF Preview to verify before submitting.'}
             />
           </div>
 

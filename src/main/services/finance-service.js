@@ -173,6 +173,9 @@ const FinanceService = {
 
   async update(id, data) {
     const user = await AuthService.getCurrentUser();
+    if (!user || !user.id) {
+      throw new Error('Session expired or user not found. Please log in again.');
+    }
     const old = await FinanceRepo.getById(id);
     if (!old) throw new Error('Proforma Invoice not found');
 
@@ -194,7 +197,91 @@ const FinanceService = {
       data = { ...data, piNumber: newNum };
     }
 
-    const res = await FinanceRepo.update(id, data);
+    if (data.billNumber !== undefined) {
+      const newBillNum = String(data.billNumber || '').trim();
+      if (!newBillNum) throw new Error('Commercial Bill Number cannot be empty');
+      data = { ...data, billNumber: newBillNum };
+    }
+
+    const roleName = user?.roleName || user?.role_name || '';
+    const isAdmin = roleName === 'Admin' || roleName === 'Super Admin';
+
+    // Non-admins always require Admin or Super Admin approval to edit a PI
+    if (!isAdmin && !data._bypassApproval) {
+      const isMetaOnlyEdit = !Array.isArray(data.items);
+      const { _bypassApproval, ...cleanData } = data;
+      const approvalPayload = {
+        piId: id,
+        oldPiNumber: old.pi_number,
+        oldBillNumber: old.bill_number || null,
+        isBilled: Boolean(old.status === 'BILLED' || old.bill_number),
+        isMetaOnlyEdit,
+        updateFields: isMetaOnlyEdit ? cleanData : undefined,
+        piNumber: cleanData.piNumber !== undefined ? cleanData.piNumber : old.pi_number,
+        billNumber: cleanData.billNumber !== undefined ? cleanData.billNumber : (old.bill_number || undefined),
+        piDate: cleanData.piDate !== undefined ? cleanData.piDate : old.pi_date,
+        billDate: cleanData.billDate !== undefined ? cleanData.billDate : (old.bill_date || undefined),
+        recipientId: cleanData.recipientId !== undefined ? cleanData.recipientId : old.recipient_id,
+        applicantName: cleanData.applicantName !== undefined ? cleanData.applicantName : old.applicant_name,
+        applicantAddress: cleanData.applicantAddress !== undefined ? cleanData.applicantAddress : old.applicant_address,
+        beneficiaryName: cleanData.beneficiaryName !== undefined ? cleanData.beneficiaryName : old.beneficiary_name,
+        beneficiaryAddress: cleanData.beneficiaryAddress !== undefined ? cleanData.beneficiaryAddress : old.beneficiary_address,
+        beneficiaryBin: cleanData.beneficiaryBin !== undefined ? cleanData.beneficiaryBin : old.beneficiary_bin,
+        bankDetails: cleanData.bankDetails !== undefined ? cleanData.bankDetails : old.bank_details,
+        buyer: cleanData.buyer !== undefined ? cleanData.buyer : old.buyer,
+        purchaseNumber: cleanData.purchaseNumber !== undefined ? cleanData.purchaseNumber : (cleanData.purchaseNo !== undefined ? cleanData.purchaseNo : (old.purchase_no || '')),
+        purchaseNo: cleanData.purchaseNo !== undefined ? cleanData.purchaseNo : (cleanData.purchaseNumber !== undefined ? cleanData.purchaseNumber : (old.purchase_no || '')),
+        currency: cleanData.currency !== undefined ? cleanData.currency : (old.currency || 'USD'),
+        currencySymbol: cleanData.currencySymbol !== undefined ? cleanData.currencySymbol : (old.currency_symbol || '$'),
+        totalQuantity: cleanData.totalQuantity !== undefined ? Number(cleanData.totalQuantity) : Number(old.total_quantity || 0),
+        totalAmount: cleanData.totalAmount !== undefined ? Number(cleanData.totalAmount) : Number(old.total_amount || 0),
+        amountInWords: cleanData.amountInWords !== undefined ? cleanData.amountInWords : (old.amount_in_words || ''),
+        netWeight: cleanData.netWeight !== undefined ? cleanData.netWeight : (old.net_weight || ''),
+        grossWeight: cleanData.grossWeight !== undefined ? cleanData.grossWeight : (old.gross_weight || ''),
+        termsConditions: cleanData.termsConditions !== undefined ? cleanData.termsConditions : (old.terms_conditions || ''),
+        notes: cleanData.notes !== undefined ? cleanData.notes : (old.notes || null),
+        items: Array.isArray(cleanData.items) ? cleanData.items : (old.items || []),
+        requesterName: user?.fullName || user?.full_name || user?.username || 'User',
+      };
+
+      const ApprovalService = require('./approval-service');
+      const approvalRes = await ApprovalService.createRequest('UPDATE_PI', approvalPayload);
+      return {
+        success: true,
+        pendingApproval: true,
+        requestId: approvalRes.requestId,
+        piNumber: approvalPayload.piNumber,
+      };
+    }
+
+    return await this._executeUpdate(id, data);
+  },
+
+  async _executeUpdate(id, data) {
+    const user = await AuthService.getCurrentUser();
+    const old = await FinanceRepo.getById(id);
+    if (!old) throw new Error('Proforma Invoice not found');
+
+    const { _bypassApproval, piId, oldPiNumber, oldBillNumber, isBilled, isMetaOnlyEdit, updateFields, requesterName, ...cleanData } = data || {};
+    let targetData = (isMetaOnlyEdit && updateFields) ? { ...updateFields } : cleanData;
+
+    if (Array.isArray(targetData.items) && (old.status === 'BILLED' || old.bill_number)) {
+      throw new Error('This Proforma Invoice is already transferred to a Commercial Bill and cannot be edited.');
+    }
+
+    if (targetData.piNumber !== undefined) {
+      const newNum = String(targetData.piNumber || '').trim();
+      if (!newNum) throw new Error('Proforma Invoice Number cannot be empty');
+      if (newNum !== old.pi_number) {
+        const clash = await FinanceRepo.getByNumber(newNum);
+        if (clash && String(clash.id) !== String(id)) {
+          throw new Error(`PI Number "${newNum}" is already used by another Proforma Invoice`);
+        }
+      }
+      targetData = { ...targetData, piNumber: newNum };
+    }
+
+    await FinanceRepo.update(id, targetData);
 
     await AuditLogsRepo.create({
       userId: user?.id,
@@ -202,10 +289,10 @@ const FinanceService = {
       entityType: 'proforma_invoice',
       entityId: id,
       oldValue: { piNumber: old.pi_number, status: old.status, totalAmount: old.total_amount, itemCount: (old.items || []).length },
-      newValue: data,
+      newValue: targetData,
     });
 
-    return { success: true };
+    return { success: true, id, piNumber: targetData.piNumber || old.pi_number };
   },
 
   async delete(id) {

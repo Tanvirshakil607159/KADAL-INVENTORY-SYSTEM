@@ -43,7 +43,14 @@ const InventoryService = {
   async getAll(filters) { return await ItemsRepo.getAll(filters); },
   async getById(id) { return await ItemsRepo.getById(id); },
   async search(query) { return await ItemsRepo.search(query); },
-  async updateTier(tierId, data) { return await ItemPriceTiersRepo.updateTier(tierId, data); },
+  async updateTier(tierId, data) {
+    const user = AuthService.getCurrentUser();
+    const role = user?.roleName || user?.role_name || '';
+    if (role !== 'Admin' && role !== 'Super Admin') {
+      throw new Error('Only Admin or Super Admin can directly edit stock-in price tiers.');
+    }
+    return await ItemPriceTiersRepo.updateTier(tierId, data);
+  },
 
   async create(data) {
     const user = AuthService.getCurrentUser();
@@ -155,27 +162,27 @@ const InventoryService = {
 
   async update(id, data) {
     const user = AuthService.getCurrentUser();
-    const isAdmin = user?.roleName === 'Admin' || user?.roleName === 'Super Admin';
+    const role = user?.roleName || user?.role_name || '';
+    const isAdmin = role === 'Admin' || role === 'Super Admin';
     if (!isAdmin) {
-      const requireApproval = SettingsRepo.get('require_inventory_approval') === 'true';
-      if (requireApproval) {
-        const ApprovalService = require('./approval-service');
-        const existing = await ItemsRepo.getById(id);
-        
-        // Enrich data for better approval UI
-        if (data.categoryId) {
-          const CategoriesRepo = require('../database/repositories/categories');
-          const cat = await CategoriesRepo.getById(data.categoryId);
-          if (cat) data.categoryName = cat.name;
-        }
-        if (data.supplierId) {
-          const SuppliersRepo = require('../database/repositories/suppliers');
-          const supp = await SuppliersRepo.getById(data.supplierId);
-          if (supp) data.supplierName = supp.name;
-        }
-        
-        return await ApprovalService.createRequest('UPDATE_ITEM', { id, data, oldData: existing });
+      const ApprovalService = require('./approval-service');
+      const existing = await ItemsRepo.getById(id);
+      if (!existing) throw new Error('Item not found');
+      if (!data.name) throw new Error('Item name is required');
+
+      // Enrich data for better approval UI
+      if (data.categoryId) {
+        const CategoriesRepo = require('../database/repositories/categories');
+        const cat = await CategoriesRepo.getById(data.categoryId);
+        if (cat) data.categoryName = cat.name;
       }
+      if (data.supplierId) {
+        const SuppliersRepo = require('../database/repositories/suppliers');
+        const supp = await SuppliersRepo.getById(data.supplierId);
+        if (supp) data.supplierName = supp.name;
+      }
+
+      return await ApprovalService.createRequest('UPDATE_ITEM', { id, data, oldData: existing });
     }
     return await this._executeUpdate(id, data);
   },

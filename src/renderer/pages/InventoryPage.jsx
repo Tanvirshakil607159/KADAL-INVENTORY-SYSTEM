@@ -312,11 +312,17 @@ export default function InventoryPage() {
                   <td>
                     <div className="table-actions">
                       <button className="btn btn-ghost btn-icon btn-sm" title="Print Barcode" onClick={() => openModal('BARCODE', item)}><Printer size={15} color="var(--text-color)" /></button>
+                      {(user?.roleName === 'Admin' || user?.roleName === 'Super Admin' || (typeof user?.permissions === 'string' ? JSON.parse(user.permissions || '{}') : user?.permissions)?.inventory === 'rw') && (
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title={user?.roleName === 'Admin' || user?.roleName === 'Super Admin' ? 'Edit Item Details' : 'Edit Item Details (Requires Admin / Super Admin Approval)'}
+                          onClick={() => openModal('ITEM_FORM', { item, buyers, distinctValues, onSaved: loadData })}
+                        >
+                          <Edit2 size={15} />
+                        </button>
+                      )}
                       {(user?.roleName === 'Admin' || user?.roleName === 'Super Admin') && (
-                        <>
-                          <button className="btn btn-ghost btn-icon btn-sm" title="Edit Item Details" onClick={() => openModal('ITEM_FORM', { item, buyers, distinctValues, onSaved: loadData })}><Edit2 size={15} /></button>
-                          <button className="btn btn-ghost btn-icon btn-sm" title="Edit Stock-In Info" onClick={() => openModal('ITEM_TIERS', { item, onSaved: loadData })}><History size={15} color="var(--primary)" /></button>
-                        </>
+                        <button className="btn btn-ghost btn-icon btn-sm" title="Edit Stock-In Info" onClick={() => openModal('ITEM_TIERS', { item, onSaved: loadData })}><History size={15} color="var(--primary)" /></button>
                       )}
                       {user?.roleName === 'Super Admin' && (
                         <button className="btn btn-ghost btn-icon btn-sm" title="Delete" onClick={() => handleDelete(item)}><Trash2 size={15} color="var(--danger)" /></button>
