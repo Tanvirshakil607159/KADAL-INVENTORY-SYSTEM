@@ -1744,17 +1744,77 @@ export const webBridge = {
     getAll: (filters = {}) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return [];
-      let query = supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').order('created_at', { ascending: false });
-      if (filters?.status) query = query.eq('status', filters.status);
-      if (filters?.requestedBy) query = query.eq('requested_by', filters.requestedBy);
-      const { data, error } = await query;
-      if (error) throw error;
-      return (data || []).map(a => {
+
+      let rows = [];
+      if (filters?.status === 'PENDING') {
+        let query = supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').eq('status', 'PENDING').order('created_at', { ascending: false });
+        if (filters?.requestedBy) query = query.eq('requested_by', filters.requestedBy);
+        const { data, error } = await query;
+        if (error) throw error;
+        rows = data || [];
+      } else {
+        const pageSize = 1000;
+        let page = 0;
+        while (rows.length < 3000) {
+          let query = supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').order('created_at', { ascending: false }).range(page * pageSize, (page + 1) * pageSize - 1);
+          if (filters?.status) query = query.eq('status', filters.status);
+          if (filters?.requestedBy) query = query.eq('requested_by', filters.requestedBy);
+          const { data, error } = await query;
+          if (error) throw error;
+          if (!data || data.length === 0) break;
+          rows = rows.concat(data);
+          if (data.length < pageSize) break;
+          page++;
+        }
+      }
+
+      const usersMap = {};
+      const fallbackApproverMap = {};
+      try {
+        const { data: users } = await supabase.from('users').select('id, full_name, username, roles(name)');
+        (users || []).forEach(u => {
+          usersMap[u.id] = { full_name: u.full_name || u.username, role_name: u.roles?.name || null };
+        });
+
+        const legacyApproved = rows.filter(r => {
+          if (r.status === 'PENDING' || r.approved_by || r.approved_by_name) return false;
+          let d = r.data;
+          try { if (typeof d === 'string') d = JSON.parse(d); } catch (e) { d = null; }
+          return !d?._approvalMeta?.decidedByName && !d?._approvalMeta?.decidedById;
+        });
+
+        if (legacyApproved.length > 0) {
+          const directIds = legacyApproved.slice(0, 500).map(r => String(r.id));
+          const { data: directLogs } = await supabase
+            .from('audit_logs')
+            .select('entity_id, user_id')
+            .eq('entity_type', 'approval')
+            .in('entity_id', directIds);
+          (directLogs || []).forEach(l => {
+            const aid = Number(l.entity_id);
+            if (aid && l.user_id && usersMap[l.user_id]) {
+              fallbackApproverMap[aid] = { userId: l.user_id, userName: usersMap[l.user_id].full_name };
+            }
+          });
+        }
+      } catch (e) {}
+
+      return rows.map(a => {
         let parsedData = a.data;
         try { if (typeof a.data === 'string') parsedData = JSON.parse(a.data); } catch (e) { }
+        const meta = (parsedData && typeof parsedData === 'object' ? parsedData._approvalMeta : null) || {};
+        const approvedById = a.approved_by || meta.decidedById || fallbackApproverMap[a.id]?.userId || null;
+        const approverName = a.approved_by_name || meta.decidedByName || (approvedById && usersMap[approvedById]?.full_name) || fallbackApproverMap[a.id]?.userName || null;
+        const approverRole = meta.decidedByRole || (approvedById && usersMap[approvedById]?.role_name) || null;
+        const decidedAt = a.decided_at || meta.decidedAt || (a.status !== 'PENDING' ? (a.updated_at || a.created_at) : null);
         return {
           ...a,
-          requester_name: a.users?.full_name,
+          requester_name: a.users?.full_name || (a.requested_by && usersMap[a.requested_by]?.full_name) || meta.requestedByName || parsedData?.requesterName || 'Unknown',
+          approved_by: approvedById,
+          approver_name: approverName,
+          approver_role: approverRole,
+          decided_at: decidedAt,
+          inventory_verified_by: meta.inventoryProcessedByName || null,
           data: parsedData,
           entityId: a.entity_id || null,
           entityNumber: a.entity_number || null
@@ -1768,9 +1828,21 @@ export const webBridge = {
       if (error) throw error;
       let parsedData = data.data;
       try { if (typeof data.data === 'string') parsedData = JSON.parse(data.data); } catch (e) { }
+      const meta = (parsedData && typeof parsedData === 'object' ? parsedData._approvalMeta : null) || {};
+      let approverName = data.approved_by_name || meta.decidedByName || null;
+      const approvedById = data.approved_by || meta.decidedById || null;
+      if (!approverName && approvedById) {
+        const { data: u } = await supabase.from('users').select('full_name, username').eq('id', approvedById).maybeSingle();
+        if (u) approverName = u.full_name || u.username;
+      }
       return {
         ...data,
-        requester_name: data.users?.full_name,
+        requester_name: data.users?.full_name || meta.requestedByName || parsedData?.requesterName || 'Unknown',
+        approved_by: approvedById,
+        approver_name: approverName,
+        approver_role: meta.decidedByRole || null,
+        decided_at: data.decided_at || meta.decidedAt || (data.status !== 'PENDING' ? (data.updated_at || data.created_at) : null),
+        inventory_verified_by: meta.inventoryProcessedByName || null,
         data: parsedData,
         entityId: data.entity_id || null,
         entityNumber: data.entity_number || null
@@ -1779,7 +1851,7 @@ export const webBridge = {
     approve: (id, notes) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      const { data: req, error: fErr } = await supabase.from('approvals').select('*').eq('id', id).single();
+      const { data: req, error: fErr } = await supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').eq('id', id).single();
       if (fErr) throw fErr;
       if (req.status !== 'PENDING') throw new Error('Request already processed');
       const payload = typeof req.data === 'string' ? JSON.parse(req.data) : req.data;
@@ -1821,9 +1893,17 @@ export const webBridge = {
           result = typeof result === 'object' ? result : { id: result };
           break;
         case 'PENDING_ITEM': {
-          // Inventory has filled in the opening stock: forward to Admin as a normal item request
+          // Inventory has filled in the opening stock: forward to Admin preserving original Merchandiser requester
           const user = getWebUser();
-          result = await queueApproval(supabase, 'CREATE_ITEM', payload, user);
+          result = await queueApproval(supabase, 'CREATE_ITEM', payload, user, {
+            requestedBy: req.requested_by,
+            requestedByName: req.users?.full_name || payload?._approvalMeta?.requestedByName || null,
+            extraMeta: {
+              inventoryProcessedById: user?.id || null,
+              inventoryProcessedByName: user?.fullName || user?.full_name || user?.username || null,
+              inventoryProcessedAt: new Date().toISOString(),
+            },
+          });
           break;
         }
         case 'UPDATE_ITEM':
@@ -1841,35 +1921,123 @@ export const webBridge = {
         default:
           throw new Error(`"${req.type}" requests must be approved in the KADAL desktop app.`);
       }
+      const actingUser = getWebUser();
+      const decidedAt = new Date().toISOString();
+      const entityId = result?.id || null;
+      const entityNumber = result?.challanNumber || result?.piNumber || result?.requisitionNo || null;
+      const updatedPayload = (payload && typeof payload === 'object') ? {
+        ...payload,
+        _approvalMeta: {
+          ...(payload._approvalMeta || {}),
+          decidedById: actingUser?.id || null,
+          decidedByName: actingUser?.fullName || actingUser?.full_name || actingUser?.username || null,
+          decidedByRole: actingUser?.roleName || actingUser?.role_name || null,
+          decision: 'APPROVED',
+          decidedAt,
+        },
+      } : payload;
+
       await supabase.from('approvals').update({
         status: 'APPROVED',
         notes: notes || null,
-        entity_id: result?.id || null,
-        entity_number: result?.challanNumber || result?.piNumber || result?.requisitionNo || null,
-        updated_at: new Date().toISOString()
+        data: JSON.stringify(updatedPayload),
+        entity_id: entityId,
+        entity_number: entityNumber,
+        updated_at: decidedAt
       }).eq('id', id).eq('status', 'PENDING');
+
+      try {
+        await supabase.from('audit_logs').insert([{
+          user_id: actingUser?.id || null,
+          action: 'APPROVE_REQUEST',
+          entity_type: 'approval',
+          entity_id: String(id),
+          new_value: JSON.stringify({
+            requestId: id,
+            type: req.type,
+            status: 'APPROVED',
+            requestedBy: req.requested_by,
+            requesterName: req.users?.full_name || payload?._approvalMeta?.requestedByName || null,
+            approvedBy: actingUser?.id || null,
+            approverName: actingUser?.fullName || actingUser?.full_name || actingUser?.username || null,
+            entityId,
+            entityNumber,
+            notes: notes || null,
+            decidedAt,
+          }),
+        }]);
+      } catch (e) {}
+
       return { success: true, result };
     }),
     reject: (id, notes) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
-      const { data: req } = await supabase.from('approvals').select('type').eq('id', id).maybeSingle();
+      const { data: req } = await supabase.from('approvals').select('*, users!approvals_requested_by_fkey(full_name)').eq('id', id).maybeSingle();
+      if (!req) throw new Error('Approval request not found');
+      if (req.status !== 'PENDING') throw new Error('Request already processed');
       if ((req?.type === 'CREATE_PI' || req?.type === 'UPDATE_PI' || req?.type === 'UPDATE_ITEM') && !isAdminUser(getWebUser())) {
         throw new Error('Only Admin or Super Admin can reject this request.');
       }
+      const actingUser = getWebUser();
+      const decidedAt = new Date().toISOString();
+      let payload = req.data;
+      try { if (typeof payload === 'string') payload = JSON.parse(payload); } catch (e) { payload = {}; }
+      const updatedPayload = (payload && typeof payload === 'object') ? {
+        ...payload,
+        _approvalMeta: {
+          ...(payload._approvalMeta || {}),
+          decidedById: actingUser?.id || null,
+          decidedByName: actingUser?.fullName || actingUser?.full_name || actingUser?.username || null,
+          decidedByRole: actingUser?.roleName || actingUser?.role_name || null,
+          decision: 'REJECTED',
+          decidedAt,
+        },
+      } : payload;
+
       const { error } = await supabase.from('approvals').update({
         status: 'REJECTED',
         notes: notes || null,
-        updated_at: new Date().toISOString()
+        data: JSON.stringify(updatedPayload),
+        updated_at: decidedAt
       }).eq('id', id);
       if (error) throw error;
+
+      try {
+        await supabase.from('audit_logs').insert([{
+          user_id: actingUser?.id || null,
+          action: 'REJECT_REQUEST',
+          entity_type: 'approval',
+          entity_id: String(id),
+          new_value: JSON.stringify({
+            requestId: id,
+            type: req.type,
+            status: 'REJECTED',
+            requestedBy: req.requested_by,
+            requesterName: req.users?.full_name || payload?._approvalMeta?.requestedByName || null,
+            rejectedBy: actingUser?.id || null,
+            rejectedByName: actingUser?.fullName || actingUser?.full_name || actingUser?.username || null,
+            notes: notes || null,
+            decidedAt,
+          }),
+        }]);
+      } catch (e) {}
+
       return { success: true };
     }),
     updateData: (id, data) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');
+      let finalData = data;
+      if (finalData && typeof finalData === 'object' && !finalData._approvalMeta) {
+        try {
+          const { data: existing } = await supabase.from('approvals').select('data').eq('id', id).maybeSingle();
+          const parsed = typeof existing?.data === 'string' ? JSON.parse(existing.data) : existing?.data;
+          if (parsed?._approvalMeta) finalData = { ...finalData, _approvalMeta: parsed._approvalMeta };
+        } catch (e) {}
+      }
       const { error } = await supabase.from('approvals').update({
-        data: JSON.stringify(data),
+        data: JSON.stringify(finalData),
         updated_at: new Date().toISOString()
       }).eq('id', id);
       if (error) throw error;
@@ -2055,17 +2223,10 @@ export const webBridge = {
           ...data,
           piNumber,
           createdBy: currentUser.id || null,
-          requesterName: currentUser.fullName || currentUser.username || 'User'
+          requesterName: currentUser.fullName || currentUser.full_name || currentUser.username || 'User'
         };
-        const { data: insertedApproval, error: appErr } = await supabase.from('approvals').insert([{
-          type: 'CREATE_PI',
-          data: JSON.stringify(approvalData),
-          requested_by: currentUser.id || null,
-          status: 'PENDING'
-        }]).select().single();
-        if (appErr) throw appErr;
-
-        return { success: true, pendingApproval: true, requestId: insertedApproval.id, piNumber };
+        const queued = await queueApproval(supabase, 'CREATE_PI', approvalData, currentUser);
+        return { ...queued, piNumber };
       }
 
       const { data: inserted, error: piErr } = await supabase.from('proforma_invoices').insert([{
@@ -2207,18 +2368,9 @@ export const webBridge = {
           requesterName: currentUser.fullName || currentUser.full_name || currentUser.username || 'User',
         };
 
-        const { data: insertedApproval, error: appErr } = await supabase.from('approvals').insert([{
-          type: 'UPDATE_PI',
-          data: JSON.stringify(approvalPayload),
-          requested_by: currentUser.id || null,
-          status: 'PENDING'
-        }]).select().single();
-        if (appErr) throw appErr;
-
+        const queued = await queueApproval(supabase, 'UPDATE_PI', approvalPayload, currentUser);
         return {
-          success: true,
-          pendingApproval: true,
-          requestId: insertedApproval.id,
+          ...queued,
           piNumber: approvalPayload.piNumber
         };
       }

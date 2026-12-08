@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import useStore from '../../store/useStore';
-import { Clock, CheckCircle, XCircle, Edit2, Download, FileText, Printer, Eye, List } from 'lucide-react';
+import { Clock, CheckCircle, XCircle, Edit2, Download, FileText, Printer, Eye, List, UserCheck } from 'lucide-react';
 import ProformaInvoicePrintView from '../finance/ProformaInvoicePrintView';
 import PiApprovalEditor from '../finance/PiApprovalEditor';
 import { parseApprovalData, buildPrintPi, toEditForm, buildApprovalPayload } from '../finance/piApprovalUtils';
@@ -161,19 +161,73 @@ export default function ApprovalReviewModal({ data, onSaved }) {
         </div>
         <div className="modal-body">
           <div style={{ marginBottom: 24 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-              <div className="topbar-user-avatar">{selectedRequest.requester_name?.charAt(0)}</div>
-              <div>
-                <div style={{ fontSize: 14, fontWeight: 600 }}>{selectedRequest.requester_name}</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Requested {new Date(selectedRequest.created_at).toLocaleString()}</div>
-              </div>
-              {selectedRequest.status !== 'PENDING' && (
-                <div style={{ marginLeft: 'auto' }}>
-                  <span className={`badge badge-${selectedRequest.status === 'APPROVED' ? 'success' : 'danger'}`} style={{ fontSize: 14, padding: '6px 16px' }}>
-                    {selectedRequest.status}
-                  </span>
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: 12,
+              marginBottom: 18,
+              padding: '12px 14px',
+              borderRadius: 8,
+              border: '1px solid var(--border)',
+              background: 'var(--bg-secondary, rgba(128,128,128,0.06))'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div className="topbar-user-avatar">{selectedRequest.requester_name?.charAt(0) || '?'}</div>
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
+                    Requested By
+                  </div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{selectedRequest.requester_name || 'Unknown'}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {new Date(selectedRequest.created_at).toLocaleString()}
+                  </div>
+                  {selectedRequest.inventory_verified_by && (
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      Inventory Verified By: <strong>{selectedRequest.inventory_verified_by}</strong>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderLeft: '1px solid var(--border)', paddingLeft: 12 }}>
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
+                    {selectedRequest.status === 'PENDING'
+                      ? 'Decision Status'
+                      : selectedRequest.status === 'APPROVED'
+                        ? 'Approved By'
+                        : 'Rejected By'}
+                  </div>
+                  {selectedRequest.status === 'PENDING' ? (
+                    <div style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 2 }}>
+                      Awaiting approval
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: 14, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <UserCheck size={14} color={selectedRequest.status === 'APPROVED' ? 'var(--success)' : 'var(--danger)'} />
+                        <span>{selectedRequest.approver_name || 'Not recorded'}</span>
+                        {selectedRequest.approver_role && (
+                          <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--text-muted)' }}>
+                            ({selectedRequest.approver_role})
+                          </span>
+                        )}
+                      </div>
+                      {selectedRequest.decided_at && (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          {new Date(selectedRequest.decided_at).toLocaleString()}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+                <span
+                  className={`badge badge-${selectedRequest.status === 'PENDING' ? 'warning' : selectedRequest.status === 'APPROVED' ? 'success' : 'danger'}`}
+                  style={{ fontSize: 12, padding: '5px 12px' }}
+                >
+                  {selectedRequest.status}
+                </span>
+              </div>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>

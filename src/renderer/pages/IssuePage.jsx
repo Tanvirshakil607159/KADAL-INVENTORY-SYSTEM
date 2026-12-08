@@ -48,6 +48,7 @@ function IssueEntryTab({ addToast, user }) {
   const [isReturnable, setIsReturnable] = useState(true);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [pendingReissuesList, setPendingReissuesList] = useState([]);
+  const [pendingCreateIssuesList, setPendingCreateIssuesList] = useState([]);
   const canDeleteIssue = ['Super Admin', 'Admin'].includes(user?.role_name) || ['Super Admin', 'Admin'].includes(user?.roleName);
 
   const PAGE_SIZE = 100;
@@ -75,6 +76,7 @@ function IssueEntryTab({ addToast, user }) {
         const issueApprovals = a.data.filter(req => req.type === 'CREATE_ISSUE' || req.type === 'REISSUE_ITEM');
         setPendingApprovalsCount(issueApprovals.length);
         setPendingReissuesList(a.data.filter(req => req.type === 'REISSUE_ITEM'));
+        setPendingCreateIssuesList(a.data.filter(req => req.type === 'CREATE_ISSUE'));
       }
     } catch (e) {
       console.error('[IssuePage] loadData error:', e);
@@ -171,10 +173,63 @@ function IssueEntryTab({ addToast, user }) {
     setProducedProducts(producedProducts.filter(p => p.id !== id));
   };
 
+  // Map every Target Item already issued (or pending CREATE_ISSUE approval) so it cannot be issued again for production
+  const alreadyIssuedTargetMap = useMemo(() => {
+    const map = {};
+    for (const iss of (issues || [])) {
+      const ids = Array.isArray(iss.target_item_ids) && iss.target_item_ids.length > 0
+        ? iss.target_item_ids
+        : (iss.produced_item_id ? [Number(iss.produced_item_id)] : []);
+      for (const rawId of ids) {
+        const tid = Number(rawId);
+        if (tid && !map[tid]) {
+          map[tid] = {
+            issueDbId: iss.id,
+            issueId: iss.issue_id,
+            recipientName: iss.recipient_name,
+            isPendingApproval: false,
+          };
+        }
+      }
+    }
+    for (const req of (pendingCreateIssuesList || [])) {
+      const d = typeof req.data === 'string' ? (() => { try { return JSON.parse(req.data); } catch { return {}; } })() : (req.data || {});
+      const pendingIds = new Set();
+      if (Array.isArray(d.producedItemIds)) d.producedItemIds.map(Number).filter(Boolean).forEach(id => pendingIds.add(id));
+      if (Array.isArray(d.producedProducts)) d.producedProducts.map(p => Number(p?.id)).filter(Boolean).forEach(id => pendingIds.add(id));
+      if (d.producedItemId) {
+        const single = Number(d.producedItemId);
+        if (single) pendingIds.add(single);
+      }
+      for (const tid of pendingIds) {
+        if (!map[tid]) {
+          map[tid] = {
+            issueDbId: null,
+            issueId: 'Pending Approval',
+            recipientName: d.recipientName || '',
+            isPendingApproval: true,
+          };
+        }
+      }
+    }
+    return map;
+  }, [issues, pendingCreateIssuesList]);
+
   const handleSubmit = async () => {
     if (!issueForm.recipientId) return addToast('error', 'Select a recipient');
     if (issueForm.issueType === 'FACTORY' && producedProducts.length === 0) {
       return addToast('error', 'Select at least one target finished product to be produced');
+    }
+    for (const p of producedProducts) {
+      const existingTarget = alreadyIssuedTargetMap[Number(p.id)];
+      if (existingTarget) {
+        return addToast(
+          'error',
+          existingTarget.isPendingApproval
+            ? `Target item "${p.name}" (${p.item_code}) already has a pending production issue awaiting approval. Only Reissue is allowed.`
+            : `Target item "${p.name}" (${p.item_code}) is already issued for production in ${existingTarget.issueId}. It cannot be issued again — please use Reissue Items on ${existingTarget.issueId}.`
+        );
+      }
     }
     if (issueItems.length === 0) return addToast('error', 'Add at least one item');
     for (const item of issueItems) {
@@ -340,8 +395,21 @@ function IssueEntryTab({ addToast, user }) {
                     type="button"
                     className="btn btn-outline btn-sm" 
                     onClick={() => openModal('TARGET_PRODUCT_BROWSER', { 
-                      items: allItems, 
-                      onSelect: (item) => { 
+                      items: allItems,
+                      initialSelectedIds: producedProducts.map(p => p.id),
+                      alreadyIssuedTargetMap,
+                      onOpenReissue: (issueDbId) => {
+                        const targetIss = issues.find(x => x.id === issueDbId);
+                        if (targetIss) {
+                          setShowForm(false);
+                          clearIssue();
+                          setProducedProducts([]);
+                          setSelectedDetailIssue(targetIss);
+                          setIsReissuing(true);
+                        }
+                      },
+                      onSelect: (item) => {
+                        if (alreadyIssuedTargetMap[Number(item.id)]) return;
                         setProducedProducts(prev => {
                           if (prev.some(p => p.id === item.id)) return prev;
                           return [...prev, item];

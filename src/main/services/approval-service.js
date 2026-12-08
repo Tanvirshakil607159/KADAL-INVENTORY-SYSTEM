@@ -1,17 +1,30 @@
 const ApprovalsRepo = require('../database/repositories/approvals');
+const AuditLogsRepo = require('../database/repositories/audit-logs');
 const AuthService = require('./auth-service');
 
 const ApprovalService = {
-  async createRequest(type, data) {
+  async createRequest(type, data, options = {}) {
     const user = await AuthService.getCurrentUser();
     if (!user || !user.id) {
       throw new Error('Session expired or user not found. Please log in again.');
     }
 
+    const requestedById = options.requestedBy || user.id;
+    const baseData = (data && typeof data === 'object') ? { ...data } : {};
+    const prevMeta = baseData._approvalMeta || {};
+    baseData._approvalMeta = {
+      ...prevMeta,
+      requestedById: prevMeta.requestedById || requestedById,
+      requestedByName: prevMeta.requestedByName || options.requestedByName || user.fullName || user.full_name || user.username || null,
+      requestedByRole: prevMeta.requestedByRole || user.roleName || user.role_name || null,
+      requestedAt: prevMeta.requestedAt || new Date().toISOString(),
+      ...(options.extraMeta || {}),
+    };
+
     const id = await ApprovalsRepo.create({
       type,
-      data,
-      requestedBy: user.id
+      data: baseData,
+      requestedBy: requestedById
     });
     return { success: true, pendingApproval: true, requestId: id };
   },
@@ -33,9 +46,19 @@ const ApprovalService = {
         case 'CREATE_ITEM':
           result = await InventoryService._executeCreate(data, { excludeApprovalId: id });
           break;
-        case 'PENDING_ITEM': // Merchandiser creates item, inventory approves -> goes to Admin Approval
-          result = await this.createRequest('CREATE_ITEM', data);
+        case 'PENDING_ITEM': { // Merchandiser creates item, inventory approves -> goes to Admin Approval
+          const invUser = await AuthService.getCurrentUser();
+          result = await this.createRequest('CREATE_ITEM', data, {
+            requestedBy: request.requested_by,
+            requestedByName: request.requester_name,
+            extraMeta: {
+              inventoryProcessedById: invUser?.id || null,
+              inventoryProcessedByName: invUser?.fullName || invUser?.full_name || invUser?.username || null,
+              inventoryProcessedAt: new Date().toISOString(),
+            },
+          });
           break;
+        }
         case 'UPDATE_ITEM': {
           const approver = await AuthService.getCurrentUser();
           const role = approver?.roleName || approver?.role_name || '';
@@ -62,7 +85,7 @@ const ApprovalService = {
           break;
         case 'CREATE_ISSUE':
           const IssueService = require('./issue-service');
-          result = await IssueService._executeCreate(data);
+          result = await IssueService._executeCreate(data, { excludeApprovalId: id });
           break;
         case 'REISSUE_ITEM': {
           const IssueService = require('./issue-service');
@@ -95,13 +118,50 @@ const ApprovalService = {
           throw new Error('Unknown approval type: ' + request.type);
       }
 
+      const actingUser = await AuthService.getCurrentUser();
+      const approvedBy = actingUser?.id || null;
+      const approvedByName = actingUser?.fullName || actingUser?.full_name || actingUser?.username || null;
+      const approvedByRole = actingUser?.roleName || actingUser?.role_name || null;
+      const decidedAt = new Date().toISOString();
+      const entityId = result?.id || null;
+      const entityNumber = result?.challanNumber || result?.gatePassNumber || result?.issueId || result?.piNumber || result?.requisitionNo || null;
+
       await ApprovalsRepo.updateStatus(
         id, 
         'APPROVED', 
         notes, 
-        result?.id || null, 
-        result?.challanNumber || result?.gatePassNumber || result?.issueId || result?.piNumber || null
+        entityId, 
+        entityNumber,
+        {
+          approvedBy,
+          approvedByName,
+          approvedByRole,
+          decidedAt,
+          currentData: data,
+        }
       );
+
+      await AuditLogsRepo.create({
+        userId: approvedBy,
+        action: 'APPROVE_REQUEST',
+        entityType: 'approval',
+        entityId: id,
+        newValue: {
+          requestId: id,
+          type: request.type,
+          status: 'APPROVED',
+          requestedBy: request.requested_by,
+          requesterName: request.requester_name || data?._approvalMeta?.requestedByName || null,
+          approvedBy,
+          approverName: approvedByName,
+          approverRole: approvedByRole,
+          entityId,
+          entityNumber,
+          notes: notes || null,
+          decidedAt,
+        },
+      });
+
       return { success: true, result };
     } catch (err) {
       console.error('[Approval Error]', err);
@@ -167,7 +227,38 @@ const ApprovalService = {
       }
     }
 
-    await ApprovalsRepo.updateStatus(id, 'REJECTED', notes);
+    const approvedBy = user?.id || null;
+    const approvedByName = user?.fullName || user?.full_name || user?.username || null;
+    const approvedByRole = user?.roleName || user?.role_name || null;
+    const decidedAt = new Date().toISOString();
+
+    await ApprovalsRepo.updateStatus(id, 'REJECTED', notes, null, null, {
+      approvedBy,
+      approvedByName,
+      approvedByRole,
+      decidedAt,
+      currentData: data,
+    });
+
+    await AuditLogsRepo.create({
+      userId: approvedBy,
+      action: 'REJECT_REQUEST',
+      entityType: 'approval',
+      entityId: id,
+      newValue: {
+        requestId: id,
+        type: request.type,
+        status: 'REJECTED',
+        requestedBy: request.requested_by,
+        requesterName: request.requester_name || data?._approvalMeta?.requestedByName || null,
+        rejectedBy: approvedBy,
+        rejectedByName: approvedByName,
+        rejectedByRole: approvedByRole,
+        notes: notes || null,
+        decidedAt,
+      },
+    });
+
     return { success: true };
   }
 };

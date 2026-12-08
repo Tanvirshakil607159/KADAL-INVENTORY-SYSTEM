@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import useStore from '../store/useStore';
 import PaginationBar from '../components/common/PaginationBar';
-import { Clock, CheckCircle, XCircle, ArrowUpDown, ArrowUp, ArrowDown, AlertCircle, Package, FileText } from 'lucide-react';
+import { Clock, CheckCircle, XCircle, ArrowUpDown, ArrowUp, ArrowDown, AlertCircle, Package, FileText, Search, UserCheck } from 'lucide-react';
 
 const PAGE_SIZE = 50;
 
@@ -550,8 +550,22 @@ export default function ApprovalsPage() {
   const [buyers, setBuyers] = useState([]);
   const [distinctValues, setDistinctValues] = useState({ names: [], colors: [], sizes: [], styles: [], purchases: [], orders: [] });
   const [sortConfig, setSortConfig] = useState({ key: 'created_at', direction: 'desc' });
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [moduleFilter, setModuleFilter] = useState('');
 
   const [currentPage, setCurrentPage] = useState(0);
+
+  const getModuleLabel = useCallback((type) => (
+    type === 'CREATE_ITEM' || type === 'UPDATE_ITEM' ? 'Inventory' :
+    type === 'STOCK_MOVEMENT' ? 'Stock' :
+    type === 'CREATE_CHALLAN' ? 'Challan' :
+    type === 'CREATE_GATE_PASS' ? 'Gate Pass' :
+    type === 'CREATE_ISSUE' ? 'Issue' :
+    type === 'REISSUE_ITEM' ? 'Reissue' :
+    type === 'CREATE_REQUISITION' ? 'Requisition' :
+    type === 'CREATE_PI' || type === 'UPDATE_PI' ? 'Finance (PI)' : type
+  ), []);
 
   const handleSort = useCallback((key) => {
     setSortConfig(prev => ({
@@ -600,16 +614,46 @@ export default function ApprovalsPage() {
 
   useEffect(() => { load(); }, []);
 
+  const visibleRequests = useMemo(() => {
+    return sortedRequests.filter(r => r.type !== 'PENDING_ITEM'); // Hide from Admin Approvals (handled in Pending Items module)
+  }, [sortedRequests]);
+
+  const pendingCount = useMemo(() => visibleRequests.filter(r => r.status === 'PENDING').length, [visibleRequests]);
+  const historyCount = useMemo(() => visibleRequests.filter(r => r.status !== 'PENDING').length, [visibleRequests]);
+
   const filteredRequests = useMemo(() => {
-    return sortedRequests.filter(r => {
-      if (r.type === 'PENDING_ITEM') return false; // Hide from Admin Approvals (handled in Pending Items module)
-      return activeTab === 'pending' ? r.status === 'PENDING' : r.status !== 'PENDING';
+    const q = searchQuery.trim().toLowerCase();
+    return visibleRequests.filter(r => {
+      const inTab = activeTab === 'pending' ? r.status === 'PENDING' : r.status !== 'PENDING';
+      if (!inTab) return false;
+      if (activeTab === 'history' && statusFilter && r.status !== statusFilter) return false;
+      const modLabel = getModuleLabel(r.type);
+      if (moduleFilter && modLabel !== moduleFilter) return false;
+      if (q) {
+        const requester = (r.requester_name || '').toLowerCase();
+        const approver = (r.approver_name || '').toLowerCase();
+        const entityNo = (r.entityNumber || r.entity_number || '').toLowerCase();
+        const notes = (r.notes || '').toLowerCase();
+        let dataBlob = '';
+        try { dataBlob = JSON.stringify(r.data || {}).toLowerCase(); } catch (e) {}
+        if (
+          !requester.includes(q) &&
+          !approver.includes(q) &&
+          !entityNo.includes(q) &&
+          !modLabel.toLowerCase().includes(q) &&
+          !notes.includes(q) &&
+          !dataBlob.includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
     });
-  }, [sortedRequests, activeTab]);
+  }, [visibleRequests, activeTab, statusFilter, moduleFilter, searchQuery, getModuleLabel]);
 
   useEffect(() => {
     setCurrentPage(0);
-  }, [activeTab, requests]);
+  }, [activeTab, requests, searchQuery, statusFilter, moduleFilter]);
 
   const totalPages = Math.ceil(filteredRequests.length / PAGE_SIZE);
   const paginatedRequests = useMemo(() => {
@@ -796,14 +840,64 @@ export default function ApprovalsPage() {
     <div className="approvals-container">
       <div className="tabs">
         <button className={`tab ${activeTab === 'pending' ? 'active' : ''}`} onClick={() => setActiveTab('pending')}>
-          Pending Approvals ({requests.filter(r => r.status === 'PENDING').length})
+          Pending Approvals ({pendingCount})
         </button>
         <button className={`tab ${activeTab === 'history' ? 'active' : ''}`} onClick={() => setActiveTab('history')}>
-          Recent History
+          Approval History ({historyCount})
         </button>
       </div>
 
       <div className="card">
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
+          <div className="search-bar" style={{ flex: 1, minWidth: 220, maxWidth: 380, margin: 0 }}>
+            <Search size={15} />
+            <input
+              className="form-input"
+              placeholder="Search by requester, approver, document #, details..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              style={{ fontSize: 13 }}
+            />
+          </div>
+          <select
+            className="form-select"
+            value={moduleFilter}
+            onChange={e => setModuleFilter(e.target.value)}
+            style={{ width: 155, fontSize: 12 }}
+          >
+            <option value="">All Modules</option>
+            <option value="Inventory">Inventory</option>
+            <option value="Stock">Stock</option>
+            <option value="Challan">Challan</option>
+            <option value="Gate Pass">Gate Pass</option>
+            <option value="Issue">Issue</option>
+            <option value="Reissue">Reissue</option>
+            <option value="Requisition">Requisition</option>
+            <option value="Finance (PI)">Finance (PI)</option>
+          </select>
+          {activeTab === 'history' && (
+            <select
+              className="form-select"
+              value={statusFilter}
+              onChange={e => setStatusFilter(e.target.value)}
+              style={{ width: 150, fontSize: 12 }}
+            >
+              <option value="">All Decisions</option>
+              <option value="APPROVED">Approved</option>
+              <option value="REJECTED">Rejected</option>
+            </select>
+          )}
+          {(searchQuery || moduleFilter || (activeTab === 'history' && statusFilter)) && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => { setSearchQuery(''); setModuleFilter(''); setStatusFilter(''); }}
+              style={{ fontSize: 12 }}
+            >
+              ✕ Clear Filters
+            </button>
+          )}
+        </div>
+
         {loading ? (
           <div className="loading"><div className="spinner"></div></div>
         ) : filteredRequests.length === 0 ? (
@@ -825,41 +919,53 @@ export default function ApprovalsPage() {
               <table className="data-table">
                 <thead>
                   <tr>
-                    <SortHeader label="Date" field="created_at" sortConfig={sortConfig} onSort={handleSort} />
-                    <SortHeader label="Requester" field="requester_name" sortConfig={sortConfig} onSort={handleSort} />
+                    <SortHeader label="Requested Date" field="created_at" sortConfig={sortConfig} onSort={handleSort} />
+                    <SortHeader label="Requested By" field="requester_name" sortConfig={sortConfig} onSort={handleSort} />
                     <SortHeader label="Module" field="type" sortConfig={sortConfig} onSort={handleSort} />
                     <th>Details</th>
                     <SortHeader label="Status" field="status" sortConfig={sortConfig} onSort={handleSort} />
+                    <SortHeader label="Approved / Rejected By" field="approver_name" sortConfig={sortConfig} onSort={handleSort} />
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {paginatedRequests.map(req => (
                     <tr key={req.id}>
-                      <td className="text-muted" style={{ fontSize: 13 }}>{new Date(req.created_at).toLocaleString()}</td>
-                      <td style={{ fontWeight: 600 }}>{req.requester_name}</td>
+                      <td className="text-muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{new Date(req.created_at).toLocaleString()}</td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{req.requester_name || 'Unknown'}</div>
+                        {req.inventory_verified_by && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            Inv. Verified: {req.inventory_verified_by}
+                          </div>
+                        )}
+                      </td>
                       <td>
                         <span className="badge badge-info">
-                          {req.type === 'CREATE_ITEM' || req.type === 'UPDATE_ITEM' ? 'Inventory' :
-                           req.type === 'STOCK_MOVEMENT' ? 'Stock' :
-                           req.type === 'CREATE_CHALLAN' ? 'Challan' :
-                           req.type === 'CREATE_GATE_PASS' ? 'Gate Pass' :
-                           req.type === 'CREATE_ISSUE' ? 'Issue' :
-                           req.type === 'REISSUE_ITEM' ? 'Reissue' :
-                           req.type === 'CREATE_PI' || req.type === 'UPDATE_PI' ? 'Finance (PI)' : req.type}
+                          {getModuleLabel(req.type)}
                         </span>
                       </td>
                       <td style={{ fontSize: 13 }}>
-                        {req.type === 'CREATE_ITEM' && `New Item: ${req.data.name}`}
-                        {req.type === 'PENDING_ITEM' && `Pending Item: ${req.data.name}`}
-                        {req.type === 'UPDATE_ITEM' && `Update Item: ${req.data.data?.name || req.data.name}`}
-                        {req.type === 'STOCK_MOVEMENT' && `Stock ${req.data.type}: ${req.data.quantity} ${req.data.itemName || 'units'}`}
-                        {req.type === 'CREATE_CHALLAN' && `New Challan: ${req.data.receiverName}`}
-                        {req.type === 'CREATE_GATE_PASS' && `New Gate Pass: ${req.data?.receiverName || req.data?.receiver_name ? `${req.data.receiverName || req.data.receiver_name} ` : ''}(${req.data?.challanIds?.length || 0} Challans)`}
-                        {req.type === 'CREATE_ISSUE' && `New Issue: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
-                        {req.type === 'REISSUE_ITEM' && `Reissue for ${req.data?.issueNumber || req.data?.issueId || '-'}: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
-                        {req.type === 'CREATE_PI' && `New PI: ${req.data?.piNumber || 'Draft'} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
-                        {req.type === 'UPDATE_PI' && `Update PI: ${req.data?.piNumber || req.data?.oldPiNumber || 'PI'}${req.data?.oldPiNumber && req.data?.piNumber && req.data.oldPiNumber !== req.data.piNumber ? ` (was ${req.data.oldPiNumber})` : ''}${req.data?.billNumber && req.data.oldBillNumber !== req.data.billNumber ? ` [Bill #: ${req.data.billNumber}]` : ''} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                        <div>
+                          {req.type === 'CREATE_ITEM' && `New Item: ${req.data?.name || '-'}`}
+                          {req.type === 'PENDING_ITEM' && `Pending Item: ${req.data?.name || '-'}`}
+                          {req.type === 'UPDATE_ITEM' && `Update Item: ${req.data?.data?.name || req.data?.name || '-'}`}
+                          {req.type === 'STOCK_MOVEMENT' && `Stock ${req.data?.type || ''}: ${req.data?.quantity || 0} ${req.data?.itemName || 'units'}`}
+                          {req.type === 'CREATE_CHALLAN' && `New Challan: ${req.data?.receiverName || '-'}`}
+                          {req.type === 'CREATE_GATE_PASS' && `New Gate Pass: ${req.data?.receiverName || req.data?.receiver_name ? `${req.data.receiverName || req.data.receiver_name} ` : ''}(${req.data?.challanIds?.length || 0} Challans)`}
+                          {req.type === 'CREATE_ISSUE' && `New Issue: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
+                          {req.type === 'REISSUE_ITEM' && `Reissue for ${req.data?.issueNumber || req.data?.issueId || '-'}: ${req.data?.recipientName || '-'} (${req.data?.items?.length || 0} Items)`}
+                          {req.type === 'CREATE_REQUISITION' && `New Requisition: ${req.data?.requisitionNo || ''} (${req.data?.requesterName || req.data?.department || '-'})`}
+                          {req.type === 'CREATE_PI' && `New PI: ${req.data?.piNumber || 'Draft'} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                          {req.type === 'UPDATE_PI' && `Update PI: ${req.data?.piNumber || req.data?.oldPiNumber || 'PI'}${req.data?.oldPiNumber && req.data?.piNumber && req.data.oldPiNumber !== req.data.piNumber ? ` (was ${req.data.oldPiNumber})` : ''}${req.data?.billNumber && req.data.oldBillNumber !== req.data.billNumber ? ` [Bill #: ${req.data.billNumber}]` : ''} (${req.data?.applicantName || 'Applicant'}) — ${req.data?.currency || 'USD'} ${Number(req.data?.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                        </div>
+                        {(req.entityNumber || req.entity_number) && (
+                          <div style={{ marginTop: 3 }}>
+                            <span className="text-mono" style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 600 }}>
+                              Doc: {req.entityNumber || req.entity_number}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td>
                         <span className={`badge badge-${req.status === 'PENDING' ? 'warning' : req.status === 'APPROVED' ? 'success' : 'danger'}`}>
@@ -867,8 +973,25 @@ export default function ApprovalsPage() {
                         </span>
                       </td>
                       <td>
+                        {req.status === 'PENDING' ? (
+                          <span className="text-muted" style={{ fontSize: 12 }}>Awaiting Approval</span>
+                        ) : (
+                          <div>
+                            <div style={{ fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 5 }}>
+                              <UserCheck size={13} color={req.status === 'APPROVED' ? 'var(--success)' : 'var(--danger)'} />
+                              <span>{req.approver_name || 'Not recorded'}</span>
+                            </div>
+                            {req.decided_at && (
+                              <div className="text-muted" style={{ fontSize: 11 }}>
+                                {new Date(req.decided_at).toLocaleString()}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td>
                         <button className="btn btn-ghost btn-sm" onClick={() => handleReview(req)}>
-                          {activeTab === 'history' ? 'View Details' : 'Review Details'}
+                          {activeTab === 'history' ? 'View Record' : 'Review Details'}
                         </button>
                       </td>
                     </tr>

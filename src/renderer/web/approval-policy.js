@@ -20,12 +20,23 @@ export async function getSettingValue(supabase, key) {
   return data?.value ?? null;
 }
 
-export async function queueApproval(supabase, type, data, user) {
+export async function queueApproval(supabase, type, data, user, options = {}) {
   if (!user?.id) throw new Error('Session expired or user not found. Please log in again.');
+  const requestedById = options.requestedBy || user.id;
+  const baseData = (data && typeof data === 'object') ? { ...data } : {};
+  const prevMeta = baseData._approvalMeta || {};
+  baseData._approvalMeta = {
+    ...prevMeta,
+    requestedById: prevMeta.requestedById || requestedById,
+    requestedByName: prevMeta.requestedByName || options.requestedByName || user.fullName || user.full_name || user.username || null,
+    requestedByRole: prevMeta.requestedByRole || user.roleName || user.role_name || null,
+    requestedAt: prevMeta.requestedAt || new Date().toISOString(),
+    ...(options.extraMeta || {}),
+  };
   const { data: inserted, error } = await supabase.from('approvals').insert([{
     type,
-    data: JSON.stringify(data),
-    requested_by: user.id,
+    data: JSON.stringify(baseData),
+    requested_by: requestedById,
     status: 'PENDING',
   }]).select().single();
   if (error) throw error;

@@ -6,6 +6,21 @@ const AuditLogsRepo = require('../database/repositories/audit-logs');
 const SettingsRepo = require('../database/repositories/settings');
 const AuthService = require('./auth-service');
 
+function extractRequestedTargetIds(data) {
+  const idSet = new Set();
+  if (Array.isArray(data?.producedItemIds)) {
+    data.producedItemIds.map(Number).filter(Boolean).forEach(id => idSet.add(id));
+  }
+  if (Array.isArray(data?.producedProducts)) {
+    data.producedProducts.map(p => Number(p?.id)).filter(Boolean).forEach(id => idSet.add(id));
+  }
+  if (data?.producedItemId) {
+    const single = Number(data.producedItemId);
+    if (single) idSet.add(single);
+  }
+  return Array.from(idSet);
+}
+
 const IssueService = {
   async getAll(filters) { return await IssuesRepo.getAll(filters); },
   async getById(id) { return await IssuesRepo.getById(id); },
@@ -16,9 +31,50 @@ const IssueService = {
     return await IssuesRepo.getNextIssueId(prefix);
   },
 
+  async _assertTargetItemsNotAlreadyIssued(data, { excludeApprovalId = null } = {}) {
+    const targetIds = extractRequestedTargetIds(data);
+    if (targetIds.length === 0) return;
+
+    const existingMap = await IssuesRepo.findExistingIssuesForTargetItems(targetIds);
+    const conflictTargetId = targetIds.find(tid => Boolean(existingMap[tid]));
+    if (conflictTargetId) {
+      const match = existingMap[conflictTargetId];
+      const itemInfo = await ItemsRepo.getById(conflictTargetId).catch(() => null);
+      const fallbackProd = (data?.producedProducts || []).find(p => Number(p?.id) === conflictTargetId);
+      const label = itemInfo
+        ? `"${itemInfo.name}" (${itemInfo.item_code})`
+        : (fallbackProd ? `"${fallbackProd.name}" (${fallbackProd.itemCode || fallbackProd.item_code || conflictTargetId})` : `Item #${conflictTargetId}`);
+      const recPart = match.recipientName ? ` (${match.recipientName})` : '';
+      throw new Error(
+        `Target item ${label} has already been issued for production in Issue ${match.issueId}${recPart}. It cannot be issued again for production — please use "Reissue Items" on Issue ${match.issueId} instead.`
+      );
+    }
+
+    // Also block duplicate new issues if another CREATE_ISSUE request for the same Target Item is pending approval
+    const ApprovalsRepo = require('../database/repositories/approvals');
+    const pendingRequests = await ApprovalsRepo.getAll({ status: 'PENDING' });
+    for (const req of (pendingRequests || [])) {
+      if (req.type !== 'CREATE_ISSUE') continue;
+      if (excludeApprovalId != null && String(req.id) === String(excludeApprovalId)) continue;
+      let reqData = req.data;
+      try { if (typeof reqData === 'string') reqData = JSON.parse(reqData); } catch (e) { reqData = {}; }
+      const pendingTargetIds = new Set(extractRequestedTargetIds(reqData));
+      const pendingConflictId = targetIds.find(tid => pendingTargetIds.has(tid));
+      if (pendingConflictId) {
+        const itemInfo = await ItemsRepo.getById(pendingConflictId).catch(() => null);
+        const label = itemInfo ? `"${itemInfo.name}" (${itemInfo.item_code})` : `Item #${pendingConflictId}`;
+        throw new Error(
+          `Target item ${label} already has a pending production issue awaiting Admin approval. It cannot be issued again for production — once approved, use "Reissue Items" on that issue instead.`
+        );
+      }
+    }
+  },
+
   async create(data) {
     if (!data.recipientId) throw new Error('Recipient is required');
     if (!data.items || data.items.length === 0) throw new Error('At least one item is required');
+
+    await this._assertTargetItemsNotAlreadyIssued(data);
 
     const user = AuthService.getCurrentUser();
     const isAdmin = user?.roleName === 'Admin' || user?.roleName === 'Super Admin' || user?.role_name === 'Admin' || user?.role_name === 'Super Admin';
@@ -88,9 +144,11 @@ const IssueService = {
     return await this._executeCreate(data);
   },
 
-  async _executeCreate(data) {
+  async _executeCreate(data, options = {}) {
     if (!data.recipientId) throw new Error('Recipient is required');
     if (!data.items || data.items.length === 0) throw new Error('At least one item is required');
+
+    await this._assertTargetItemsNotAlreadyIssued(data, { excludeApprovalId: options.excludeApprovalId });
 
     // 1. Validate initial stock availability and prepare stock changes
     const stockChanges = [];

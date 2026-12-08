@@ -2,23 +2,26 @@ const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
 
 function extractProdIds(record) {
-  let prodIds = [];
+  if (!record) return [];
+  const idSet = new Set();
   if (record.produced_item_ids) {
     try {
       const parsed = typeof record.produced_item_ids === 'string' ? JSON.parse(record.produced_item_ids) : record.produced_item_ids;
-      if (Array.isArray(parsed)) prodIds = parsed.map(Number).filter(Boolean);
+      if (Array.isArray(parsed)) parsed.map(Number).filter(Boolean).forEach(id => idSet.add(id));
     } catch (e) {}
   }
-  if (prodIds.length === 0 && record.remarks) {
-    const match = String(record.remarks).match(/\[PRODUCED_ITEM_IDS:([0-9,]+)\]/);
+  const remarksSource = record._raw_remarks || record.remarks;
+  if (remarksSource) {
+    const match = String(remarksSource).match(/\[PRODUCED_ITEM_IDS:([0-9,\s]+)\]/);
     if (match && match[1]) {
-      prodIds = match[1].split(',').map(Number).filter(Boolean);
+      match[1].split(',').map(s => Number(s.trim())).filter(Boolean).forEach(id => idSet.add(id));
     }
   }
-  if (prodIds.length === 0 && record.produced_item_id) {
-    prodIds = [Number(record.produced_item_id)];
+  if (record.produced_item_id) {
+    const singleId = Number(record.produced_item_id);
+    if (singleId) idSet.add(singleId);
   }
-  return prodIds;
+  return Array.from(idSet);
 }
 
 function cleanRemarks(remarks) {
@@ -67,6 +70,7 @@ const IssuesRepo = {
       const data = await fetchAllSupabase(query);
       return data.map(r => ({
         ...r,
+        target_item_ids: extractProdIds(r),
         remarks: cleanRemarks(r.remarks),
         created_by_name: r.users?.full_name,
         item_count: (r.issue_items || []).length,
@@ -98,8 +102,41 @@ const IssuesRepo = {
 
     return rows.map(r => ({
       ...r,
+      target_item_ids: extractProdIds(r),
       remarks: cleanRemarks(r.remarks)
     }));
+  },
+
+  async findExistingIssuesForTargetItems(targetItemIds = []) {
+    const targetSet = new Set((targetItemIds || []).map(Number).filter(Boolean));
+    if (targetSet.size === 0) return {};
+
+    let records = [];
+    if (isCloudEnabled()) {
+      const supabase = getSupabase();
+      records = await fetchAllSupabase(
+        supabase.from('issues').select('*').order('created_at', { ascending: true })
+      );
+    } else {
+      records = dbPrepare('SELECT * FROM issues ORDER BY created_at ASC').all();
+    }
+
+    const matches = {};
+    for (const r of (records || [])) {
+      const prodIds = extractProdIds(r);
+      for (const pid of prodIds) {
+        if (targetSet.has(pid) && !matches[pid]) {
+          matches[pid] = {
+            id: r.id,
+            issueId: r.issue_id,
+            recipientName: r.recipient_name,
+            issueType: r.issue_type,
+            status: r.status,
+          };
+        }
+      }
+    }
+    return matches;
   },
 
   async getById(id) {

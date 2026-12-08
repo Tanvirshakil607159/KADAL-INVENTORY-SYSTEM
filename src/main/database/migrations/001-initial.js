@@ -342,6 +342,15 @@ function runMigrations(db) {
       console.log('[DB] Migration 038-allow-transfer-stock-transactions applied successfully');
     }
   }
+
+  // NEW MIGRATION: 039-add-approver-tracking
+  const applied39 = db.exec("SELECT * FROM _migrations WHERE name = '039-add-approver-tracking'");
+  if (applied39.length === 0 || applied39[0].values.length === 0) {
+    console.log('[DB] Running migration: 039-add-approver-tracking');
+    applyThirtyNinthMigration(db);
+    db.run("INSERT INTO _migrations (name) VALUES ('039-add-approver-tracking')");
+    console.log('[DB] Migration 039-add-approver-tracking applied successfully');
+  }
 }
 
 // Warehouse transfers log a 'TRANSFER' stock transaction, but the original table only allowed
@@ -1242,5 +1251,11 @@ function applyThirtySeventhMigration(db) {
   } catch (e) {
     console.error('[DB] Migration 037 error:', e.message);
   }
+}
+
+function applyThirtyNinthMigration(db) {
+  try { db.run(`ALTER TABLE approvals ADD COLUMN approved_by INTEGER REFERENCES users(id)`); } catch (e) {}
+  try { db.run(`ALTER TABLE approvals ADD COLUMN approved_by_name TEXT`); } catch (e) {}
+  try { db.run(`ALTER TABLE approvals ADD COLUMN decided_at DATETIME`); } catch (e) {}
 }
 

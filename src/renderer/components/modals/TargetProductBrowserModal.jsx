@@ -2,13 +2,13 @@ import SearchableSelect from '../ui/SearchableSelect';
 import React, { useState, useMemo, useEffect } from 'react';
 import useStore from '../../store/useStore';
 import PaginationBar from '../common/PaginationBar';
-import { Search, CheckCircle } from 'lucide-react';
+import { Search, CheckCircle, Lock, RotateCcw } from 'lucide-react';
 
 const PAGE_SIZE = 50;
 
 export default function TargetProductBrowserModal({ data }) {
   const { closeModal, setModalMinimized, modal, addToast } = useStore();
-  const { items: allItems = [], onSelect, initialSelectedIds = [] } = data;
+  const { items: allItems = [], onSelect, initialSelectedIds = [], alreadyIssuedTargetMap = {}, onOpenReissue } = data;
   const isMinimized = modal?.isMinimized;
 
   const [selectedIds, setSelectedIds] = useState(initialSelectedIds);
@@ -56,6 +56,16 @@ export default function TargetProductBrowserModal({ data }) {
   }, [filteredItems, currentPage]);
 
   const selectProduct = (item) => {
+    const issuedInfo = alreadyIssuedTargetMap[item.id] || alreadyIssuedTargetMap[Number(item.id)];
+    if (issuedInfo) {
+      addToast(
+        'warning',
+        issuedInfo.isPendingApproval
+          ? `"${item.name}" already has a pending production issue awaiting approval and cannot be issued again.`
+          : `"${item.name}" is already issued for production (${issuedInfo.issueId}). Only Reissue is allowed.`
+      );
+      return;
+    }
     if (!selectedIds.includes(item.id)) {
       setSelectedIds([...selectedIds, item.id]);
     }
@@ -136,15 +146,16 @@ export default function TargetProductBrowserModal({ data }) {
                   <th style={{ textAlign: 'right' }}>Order Qty</th>
                   <th style={{ textAlign: 'right' }}>Stock</th>
                   <th>Unit</th>
-                  <th style={{ width: 100 }}></th>
+                  <th style={{ width: 165 }}></th>
                 </tr>
               </thead>
               <tbody>
                 {filteredItems.length === 0 && <tr><td colSpan={9} className="text-center text-muted" style={{ padding: 30 }}>No items match your filters</td></tr>}
                 {paginatedItems.map(item => {
                   const isAdded = selectedIds.includes(item.id);
+                  const issuedInfo = alreadyIssuedTargetMap[item.id] || alreadyIssuedTargetMap[Number(item.id)];
                   return (
-                    <tr key={item.id}>
+                    <tr key={item.id} style={issuedInfo ? { opacity: 0.78 } : undefined}>
                       <td>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>{item.name}</div>
                         <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{item.item_code}{item.size ? ` | ${item.size}` : ''}{item.color ? ` | ${item.color}` : ''}</div>
@@ -159,13 +170,42 @@ export default function TargetProductBrowserModal({ data }) {
                       </td>
                       <td style={{ fontSize: 12 }}>{item.unit}</td>
                       <td>
-                        <button 
-                          className={`btn btn-sm ${isAdded ? 'btn-primary' : 'btn-outline'}`} 
-                          onClick={() => selectProduct(item)} 
-                          style={{ fontSize: 11 }}
-                        >
-                          <CheckCircle size={12} /> {isAdded ? 'Added ✓' : 'Add'}
-                        </button>
+                        {issuedInfo ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                            <span
+                              className="badge badge-warning"
+                              style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                              title={issuedInfo.isPendingApproval
+                                ? 'Already pending approval for production issue. Cannot be issued again.'
+                                : `Already issued as Target Item in ${issuedInfo.issueId}${issuedInfo.recipientName ? ` (${issuedInfo.recipientName})` : ''}. Only Reissue is allowed.`}
+                            >
+                              <Lock size={10} /> {issuedInfo.isPendingApproval ? 'Pending Issue' : `Issued (${issuedInfo.issueId})`}
+                            </span>
+                            {!issuedInfo.isPendingApproval && issuedInfo.issueDbId && onOpenReissue && (
+                              <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                style={{ fontSize: 10, padding: '2px 8px' }}
+                                title={`Open ${issuedInfo.issueId} to Reissue items`}
+                                onClick={() => {
+                                  closeModal();
+                                  onOpenReissue(issuedInfo.issueDbId);
+                                  addToast('info', `Opened ${issuedInfo.issueId} for Reissue ("${item.name}" is already issued for production)`);
+                                }}
+                              >
+                                <RotateCcw size={10} /> Reissue Only
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <button 
+                            className={`btn btn-sm ${isAdded ? 'btn-primary' : 'btn-outline'}`} 
+                            onClick={() => selectProduct(item)} 
+                            style={{ fontSize: 11 }}
+                          >
+                            <CheckCircle size={12} /> {isAdded ? 'Added ✓' : 'Add'}
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

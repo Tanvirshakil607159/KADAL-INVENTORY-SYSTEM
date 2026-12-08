@@ -262,7 +262,7 @@ const FinanceService = {
     const old = await FinanceRepo.getById(id);
     if (!old) throw new Error('Proforma Invoice not found');
 
-    const { _bypassApproval, piId, oldPiNumber, oldBillNumber, isBilled, isMetaOnlyEdit, updateFields, requesterName, ...cleanData } = data || {};
+    const { _bypassApproval, _approvalMeta, piId, oldPiNumber, oldBillNumber, isBilled, isMetaOnlyEdit, updateFields, requesterName, ...cleanData } = data || {};
     let targetData = (isMetaOnlyEdit && updateFields) ? { ...updateFields } : cleanData;
 
     if (Array.isArray(targetData.items) && (old.status === 'BILLED' || old.bill_number)) {
