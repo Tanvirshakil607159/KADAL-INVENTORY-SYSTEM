@@ -13,7 +13,6 @@ import BackupPage from './pages/BackupPage';
 import Sidebar from './components/layout/Sidebar';
 import TabBar from './components/layout/TabBar';
 import TopBar from './components/layout/TopBar';
-import DesktopBar from './components/layout/DesktopBar';
 import ToastContainer from './components/common/ToastContainer';
 import ConfirmDialog from './components/common/ConfirmDialog';
 import LoginPage from './pages/LoginPage';
@@ -203,8 +202,7 @@ export default function App() {
   };
 
   return (
-    <div className="monterey-desktop">
-      <DesktopBar />
+    <div className="app-shell">
       <div className="app-layout">
         <Sidebar />
         <div className="main-content">

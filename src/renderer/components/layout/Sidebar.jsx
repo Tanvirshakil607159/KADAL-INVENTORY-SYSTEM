@@ -106,7 +106,7 @@ export default function Sidebar() {
           const hasDot = notificationDots[item.id];
           const openTabLabel = `Open ${item.label} in new tab`;
           return (
-            <div key={item.id} className={`sidebar-nav-row ${currentPage === item.id ? 'active' : ''}`}>
+            <div key={item.id} className={`sidebar-nav-row ${currentPage === item.id ? 'active' : ''}`} data-module={item.id}>
               <button
                 className={`sidebar-nav-item ${currentPage === item.id ? 'active' : ''}`}
                 onClick={(e) => {
@@ -123,8 +123,7 @@ export default function Sidebar() {
                   }
                 }}
                 aria-current={currentPage === item.id ? 'page' : undefined}
-                style={{ '--icon-delay': `${index * -0.47}s` }}
-                data-tone={['violet', 'mint', 'peach', 'rose'][index % 4]}
+                style={{ '--icon-delay': `${index * -0.37}s` }}
               >
                 <span className="nav-icon"><Icon size={17} /></span>
                 <span style={{ flex: 1 }}>{item.label}</span>

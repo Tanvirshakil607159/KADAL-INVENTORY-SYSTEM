@@ -42,15 +42,14 @@ export default function NewTabPage() {
       </div>
 
       <div className="newtab-grid">
-        {items.map((item, idx) => {
+        {items.map((item) => {
           const Icon = item.icon;
-          const tone = ['violet', 'mint', 'peach', 'rose'][idx % 4];
           return (
             <button
               key={item.id}
               type="button"
               className="newtab-card"
-              data-tone={tone}
+              data-module={item.id}
               onClick={(e) => {
                 if (e.ctrlKey || e.metaKey) {
                   openTab(item.id);

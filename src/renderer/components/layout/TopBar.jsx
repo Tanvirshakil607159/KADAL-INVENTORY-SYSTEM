@@ -20,7 +20,6 @@ export default function TopBar() {
           aria-label="Open navigation" aria-expanded={sidebarOpen} aria-controls="app-sidebar"
           onClick={() => setSidebarOpen(!sidebarOpen)}><PanelLeft size={19} /></button>
         <div>
-          <span className="workspace-eyebrow">KADAL / WORKSPACE</span>
           <h2 className="topbar-title">{currentTitle}</h2>
         </div>
       </div>
