@@ -1,7 +1,8 @@
 import React from 'react';
 import useStore from '../../store/useStore';
 import { getVisibleNavItems } from '../../utils/moduleNavigation';
-import { Home, PackageOpen, LogOut, ChevronRight, X, Plus } from 'lucide-react';
+import { Home, LogOut, ChevronRight, X, Plus } from 'lucide-react';
+import logo from '../../assets/logo.png';
 
 export default function Sidebar() {
   const { currentPage, setPage, openTab, user, logout, addToast, notificationDots, clearNotificationDot, setShowLanding, sidebarOpen, setSidebarOpen } = useStore();
@@ -85,7 +86,7 @@ export default function Sidebar() {
     <aside id="app-sidebar" ref={sidebarRef} className={`sidebar ${sidebarOpen ? 'active' : ''}`} inert={isMobile && !sidebarOpen} aria-label="Main navigation">
       <div className="sidebar-brand">
         <button className="brand-link" onClick={() => setShowLanding(true)} title="Go to Home / Showcase">
-          <span className="brand-mark"><PackageOpen size={25} /></span>
+          <span className="brand-mark"><img src={logo} alt="K.A. Design Accessories Ltd." className="brand-mark-logo" /></span>
           <span><strong>KADAL<span className="brand-dot">.</span></strong><small>KA Design Accessories</small></span>
         </button>
         <button className="btn-icon sidebar-close" aria-label="Close navigation" onClick={closeNavigation}><X size={18} /></button>

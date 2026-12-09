@@ -1054,8 +1054,9 @@ function getReportColumns(type) {
       return [
         { key: 'challan_number', label: 'Challan No', width: 65 },
         { key: 'challan_date', label: 'Date', width: 55, format: (v) => v ? new Date(v).toLocaleDateString('en-GB') : '' },
-        { key: 'receiver_name', label: 'Receiver', width: 75 },
-        { key: 'buyer_name', label: 'Buyer', width: 65, format: (v, r) => r.buyer_name || '-' },
+        { key: 'receiver_name', label: 'Receiver', width: 70 },
+        { key: 'truck_number', label: 'Truck No', width: 55, format: (v, r) => r.truck_number || r.track_number || '-' },
+        { key: 'buyer_name', label: 'Buyer', width: 60, format: (v, r) => r.buyer_name || '-' },
         { key: 'item_name', label: 'Item Details', width: 110, format: (v, r) => `${r.item_name || '-'}\n${[r.size, r.color].filter(Boolean).join(' / ') || '-'}` },
         { key: 'style_order_purchase', label: 'Style / Order / Purchase', width: 120, format: (v, r) => `${r.style_name || '-'}\n${r.order_number || '-'} / ${r.purchase_no || '-'}` },
         { key: 'order_quantity', label: 'Order Qty', width: 45, align: 'right', format: (v, r) => r.order_quantity ?? 0 },

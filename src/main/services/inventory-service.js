@@ -39,6 +39,16 @@ function rememberRequest(requestId, result) {
   recentRequestIds.set(requestId, { at: now, result });
 }
 
+async function assertValidItemOrderStylePurchase(data) {
+  if (!data) return;
+  const { assertNoLeadingOrTrailingSpaces } = await import('../../shared/order-style-purchase-validation.mjs');
+  assertNoLeadingOrTrailingSpaces([
+    { key: 'styleName', label: 'Style Name', value: data.styleName },
+    { key: 'purchaseNo', label: 'Purchase No', value: data.purchaseNo },
+    { key: 'orderNumber', label: 'Order Number', value: data.orderNumber },
+  ]);
+}
+
 const InventoryService = {
   async getAll(filters) { return await ItemsRepo.getAll(filters); },
   async getById(id) { return await ItemsRepo.getById(id); },
@@ -53,6 +63,7 @@ const InventoryService = {
   },
 
   async create(data) {
+    await assertValidItemOrderStylePurchase(data);
     const user = AuthService.getCurrentUser();
     
     // intercept Merchandiser item creation
@@ -113,6 +124,7 @@ const InventoryService = {
 
   async _executeCreate(data, options = {}) {
     if (!data.name) throw new Error('Item name is required');
+    await assertValidItemOrderStylePurchase(data);
     
     if (!data.itemCode) {
       data.itemCode = await ItemsRepo.getNextCode(options.excludeApprovalId);
@@ -161,6 +173,7 @@ const InventoryService = {
   },
 
   async update(id, data) {
+    await assertValidItemOrderStylePurchase(data);
     const user = AuthService.getCurrentUser();
     const role = user?.roleName || user?.role_name || '';
     const isAdmin = role === 'Admin' || role === 'Super Admin';
@@ -191,6 +204,7 @@ const InventoryService = {
     const existing = await ItemsRepo.getById(id);
     if (!existing) throw new Error('Item not found');
     if (!data.name) throw new Error('Item name is required');
+    await assertValidItemOrderStylePurchase(data);
     await ItemsRepo.update(id, data);
     await FinanceRepo.syncItemUpdates(id, data, existing);
     AuditLogsRepo.create({ userId: AuthService.getCurrentUser()?.id, action: 'UPDATE', entityType: 'item', entityId: id, oldValue: { name: existing.name }, newValue: data });

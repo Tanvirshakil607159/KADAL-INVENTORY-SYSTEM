@@ -181,6 +181,7 @@ export default function ChallanHistoryPage() {
             <div>
               <p className="text-muted" style={{ fontSize: 12 }}>Details</p>
               <p>Date: <strong>{new Date(detail.challan_date).toLocaleDateString('en-GB')}</strong></p>
+              <p>Truck Number: <strong>{detail.truck_number || detail.track_number || '-'}</strong></p>
               <p>Status: <span className={`badge badge-${detail.status === 'ACTIVE' ? 'success' : 'danger'}`}>{detail.status === 'ACTIVE' ? 'Active' : 'Inactive'}</span></p>
               <p>Created by: {detail.created_by_name}</p>
             </div>
@@ -246,7 +247,7 @@ export default function ChallanHistoryPage() {
     <div>
       <div className="toolbar">
         <div className="toolbar-left">
-          <div className="search-bar"><Search /><input className="form-input" placeholder="Search by challan no or receiver..." value={search} onChange={e => setSearch(e.target.value)} /></div>
+          <div className="search-bar"><Search /><input className="form-input" placeholder="Search by challan no, receiver, or truck no..." value={search} onChange={e => setSearch(e.target.value)} /></div>
           <SearchableSelect className="form-select" value={statusFilter} onValueChange={value => setStatusFilter(value)} style={{ width: 'auto', minWidth: 120, padding: '8px 32px 8px 12px', fontSize: 13 }}>
             <option value="">All Status</option>
             <option value="ACTIVE">Active</option>
@@ -289,6 +290,7 @@ export default function ChallanHistoryPage() {
                   <SortHeader label="Challan No" field="challan_number" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Date" field="challan_date" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Receiver" field="receiver_name" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Truck No" field="truck_number" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Items" field="item_names" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Qty" field="total_quantity" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Status" field="status" sortConfig={sortConfig} onSort={handleSort} />
@@ -302,6 +304,7 @@ export default function ChallanHistoryPage() {
                     <td className="text-mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{c.challan_number}</td>
                     <td>{new Date(c.challan_date).toLocaleDateString('en-GB')}</td>
                     <td style={{ fontWeight: 600 }}>{c.receiver_name}</td>
+                    <td className="text-mono" style={{ fontSize: 12 }}>{c.truck_number || c.track_number || '-'}</td>
                     <td className="text-muted" style={{ maxWidth: 200, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={c.item_names}>{c.item_names || '-'}</td>
                     <td className="text-right text-mono fw-bold">{c.total_quantity}</td>
                     <td><span className={`badge badge-${c.status === 'ACTIVE' ? 'success' : 'danger'}`}>{c.status === 'ACTIVE' ? 'Active' : 'Inactive'}</span></td>

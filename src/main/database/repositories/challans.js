@@ -8,6 +8,35 @@ function seqAfterPrefix(number, head) {
   return parseInt(number.slice(head.length), 10);
 }
 
+function stripTruckTag(notes) {
+  if (!notes) return null;
+  const cleaned = String(notes).replace(/\s*\[TRU?CK_NO:[^\]]+\]\s*/gi, ' ').replace(/\s*\[TRACK_NO:[^\]]+\]\s*/gi, ' ').trim();
+  return cleaned || null;
+}
+
+function encodeChallanNotesWithTruck(notes, truckNumber) {
+  const cleanNotes = stripTruckTag(notes) || '';
+  const cleanTruck = String(truckNumber || '').replace(/[\[\]\r\n]/g, '').trim();
+  if (!cleanTruck) return cleanNotes || null;
+  const tag = `[TRUCK_NO:${cleanTruck}]`;
+  return cleanNotes ? `${cleanNotes} ${tag}` : tag;
+}
+
+function normalizeChallanTruck(record) {
+  if (!record) return record;
+  let truck = record.truck_number || record.truckNumber || record.track_number || record.trackNumber || '';
+  if (!truck && record.notes) {
+    const match = String(record.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+    if (match && match[1]) truck = match[1].trim();
+  }
+  const cleanTruck = String(truck || '').trim() || null;
+  record.truck_number = cleanTruck;
+  record.truckNumber = cleanTruck;
+  record.track_number = cleanTruck;
+  record.notes = stripTruckTag(record.notes);
+  return record;
+}
+
 const ChallansRepo = {
   async getAll(filters = {}) {
     if (isCloudEnabled()) {
@@ -30,7 +59,7 @@ const ChallansRepo = {
 
       let result = data.map(c => {
         const ci = c.challan_items || [];
-        return {
+        return normalizeChallanTruck({
           ...c,
           created_by_name: c.users?.full_name,
           item_count: ci.length,
@@ -40,7 +69,7 @@ const ChallansRepo = {
           style_names: [...new Set(ci.map(item => item.items?.style_name).filter(Boolean))].join(', '),
           order_numbers: [...new Set(ci.map(item => item.items?.order_number).filter(Boolean))].join(', '),
           purchase_nos: [...new Set(ci.map(item => item.items?.purchase_no).filter(Boolean))].join(', ')
-        };
+        });
       });
 
       // In-memory filtering for deep joins
@@ -52,6 +81,7 @@ const ChallansRepo = {
             const s = filters.search.toLowerCase();
             const matchSearch = c.challan_number?.toLowerCase().includes(s) || 
                                 c.receiver_name?.toLowerCase().includes(s) ||
+                                c.truck_number?.toLowerCase().includes(s) ||
                                 ci.some(item => item.items?.name?.toLowerCase().includes(s) || 
                                                 item.items?.style_name?.toLowerCase().includes(s) || 
                                                 item.items?.order_number?.toLowerCase().includes(s) || 
@@ -77,8 +107,8 @@ const ChallansRepo = {
     let where = []; let params = [];
     if (filters.status) { where.push('c.status = ?'); params.push(filters.status); }
     if (filters.search) { 
-      where.push('(c.challan_number LIKE ? OR c.receiver_name LIKE ? OR EXISTS (SELECT 1 FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id AND (i.name LIKE ? OR i.style_name LIKE ? OR i.order_number LIKE ? OR i.purchase_no LIKE ?)))'); 
-      const s = `%${filters.search}%`; params.push(s, s, s, s, s, s); 
+      where.push('(c.challan_number LIKE ? OR c.receiver_name LIKE ? OR c.truck_number LIKE ? OR c.notes LIKE ? OR EXISTS (SELECT 1 FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id AND (i.name LIKE ? OR i.style_name LIKE ? OR i.order_number LIKE ? OR i.purchase_no LIKE ?)))'); 
+      const s = `%${filters.search}%`; params.push(s, s, s, s, s, s, s, s); 
     }
     if (filters.styleName) {
       where.push('EXISTS (SELECT 1 FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id AND i.style_name = ?)');
@@ -134,7 +164,7 @@ const ChallansRepo = {
       FROM challans c 
       LEFT JOIN users u ON c.created_by = u.id 
       LEFT JOIN proforma_invoices pi ON c.pi_id = pi.id
-      ${w} ORDER BY c.challan_date DESC LIMIT ${limit}`).all(...params);
+      ${w} ORDER BY c.challan_date DESC LIMIT ${limit}`).all(...params).map(r => normalizeChallanTruck(r));
   },
 
   async getDetailedHistory(filters = {}) {
@@ -143,7 +173,7 @@ const ChallansRepo = {
       const supabase = getSupabase();
       let query = supabase.from('challan_items').select(`
         id, quantity, unit, notes, challan_id,
-        challans!inner(challan_number, challan_date, receiver_name, status, created_at, users!challans_created_by_fkey(full_name)),
+        challans!inner(challan_number, challan_date, receiver_name, notes, status, created_at, users!challans_created_by_fkey(full_name)),
         items!inner(*, categories(name))
       `).order('challan_date', { foreignTable: 'challans', ascending: false });
 
@@ -194,7 +224,7 @@ const ChallansRepo = {
 
       let result = data.map(row => {
         const item = row.items;
-        const challan = row.challans;
+        const challan = normalizeChallanTruck({ ...row.challans });
         const total_shipped = totalMap[item.id] || 0;
         return {
           id: row.id,
@@ -204,6 +234,8 @@ const ChallansRepo = {
           challan_number: challan.challan_number,
           challan_date: challan.challan_date,
           receiver_name: challan.receiver_name,
+          truck_number: challan.truck_number,
+          track_number: challan.truck_number,
           status: challan.status,
           created_by_name: challan.users?.full_name,
           item_name: item.name,
@@ -345,7 +377,7 @@ const ChallansRepo = {
         });
       }
 
-      return challan;
+      return normalizeChallanTruck(challan);
     }
 
     const challan = dbPrepare(`SELECT c.*, u.full_name as created_by_name, u2.full_name as cancelled_by_name, pi.pi_number FROM challans c LEFT JOIN users u ON c.created_by = u.id LEFT JOIN users u2 ON c.cancelled_by = u2.id LEFT JOIN proforma_invoices pi ON c.pi_id = pi.id WHERE c.challan_number = ?`).get(number);
@@ -359,7 +391,7 @@ const ChallansRepo = {
         ORDER BY ci.id
       `).all(challan.id);
     }
-    return challan;
+    return normalizeChallanTruck(challan);
   },
 
   async getById(id) {
@@ -419,7 +451,7 @@ const ChallansRepo = {
         });
       }
 
-      return challan;
+      return normalizeChallanTruck(challan);
     }
 
     const challan = dbPrepare(`SELECT c.*, u.full_name as created_by_name, u2.full_name as cancelled_by_name, pi.pi_number FROM challans c LEFT JOIN users u ON c.created_by = u.id LEFT JOIN users u2 ON c.cancelled_by = u2.id LEFT JOIN proforma_invoices pi ON c.pi_id = pi.id WHERE c.id = ?`).get(id);
@@ -433,11 +465,14 @@ const ChallansRepo = {
         ORDER BY ci.id
       `).all(id);
     }
-    return challan;
+    return normalizeChallanTruck(challan);
   },
 
-  async create({ challanNumber, receiverName, receiverContact, receiverAddress, notes, challanDate, createdBy, items, piId, pi_id }) {
+  async create({ challanNumber, receiverName, receiverContact, receiverAddress, truckNumber, truck_number, trackNumber, track_number, notes, challanDate, createdBy, items, piId, pi_id }) {
     let linkedPiId = piId || pi_id || null;
+    const rawTruck = String(truckNumber ?? truck_number ?? trackNumber ?? track_number ?? '').replace(/[\[\]\r\n]/g, '').trim() || null;
+    const encodedNotes = encodeChallanNotesWithTruck(notes, rawTruck);
+    const cleanNotes = stripTruckTag(notes);
     // Check for duplicate challan number
     if (isCloudEnabled()) {
       const { data: existing } = await getSupabase().from('challans').select('id').eq('challan_number', challanNumber).single();
@@ -494,7 +529,7 @@ const ChallansRepo = {
         receiver_name: receiverName,
         receiver_contact: receiverContact || null,
         receiver_address: receiverAddress || null,
-        notes: notes || null,
+        notes: encodedNotes || null,
         challan_date: challanDate,
         created_by: createdBy
       };
@@ -503,8 +538,22 @@ const ChallansRepo = {
         insertObj.received_status = 'PENDING';
       }
 
-      const { data: challan, error } = await supabase.from('challans').insert([insertObj]).select().single();
-      if (error) throw error;
+      let challan = null;
+      if (rawTruck) {
+        const { data: withTruckCol, error: truckColErr } = await supabase
+          .from('challans')
+          .insert([{ ...insertObj, truck_number: rawTruck }])
+          .select()
+          .single();
+        if (!truckColErr && withTruckCol) {
+          challan = withTruckCol;
+        }
+      }
+      if (!challan) {
+        const { data: fallbackChallan, error } = await supabase.from('challans').insert([insertObj]).select().single();
+        if (error) throw error;
+        challan = fallbackChallan;
+      }
       
       const challanItems = items.map(item => {
         const itemId = item.itemId || item.item_id;
@@ -587,9 +636,16 @@ const ChallansRepo = {
       }
     }
 
-    const r = dbPrepare(`INSERT INTO challans (challan_number, receiver_name, receiver_contact, receiver_address, notes, challan_date, created_by, pi_id, received_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`).run(
-      challanNumber, receiverName, receiverContact||null, receiverAddress||null, notes||null, challanDate, createdBy, linkedPiId
-    );
+    let r;
+    try {
+      r = dbPrepare(`INSERT INTO challans (challan_number, receiver_name, receiver_contact, receiver_address, truck_number, notes, challan_date, created_by, pi_id, received_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`).run(
+        challanNumber, receiverName, receiverContact||null, receiverAddress||null, rawTruck, cleanNotes||null, challanDate, createdBy, linkedPiId
+      );
+    } catch (e) {
+      r = dbPrepare(`INSERT INTO challans (challan_number, receiver_name, receiver_contact, receiver_address, notes, challan_date, created_by, pi_id, received_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`).run(
+        challanNumber, receiverName, receiverContact||null, receiverAddress||null, encodedNotes||null, challanDate, createdBy, linkedPiId
+      );
+    }
     const challanId = r.lastInsertRowid;
     for (const item of items) {
       const itemId = item.itemId || item.item_id;
@@ -892,7 +948,7 @@ const ChallansRepo = {
   },
 
   async getFieldSuggestions(field, query = '') {
-    const validFields = { 'receiverName': 'receiver_name', 'receiverContact': 'receiver_contact', 'receiverAddress': 'receiver_address', 'notes': 'notes' };
+    const validFields = { 'receiverName': 'receiver_name', 'receiverContact': 'receiver_contact', 'receiverAddress': 'receiver_address', 'truckNumber': 'truck_number', 'trackNumber': 'truck_number', 'notes': 'notes' };
     const dbField = validFields[field];
     if (!dbField) return [];
 
@@ -905,6 +961,38 @@ const ChallansRepo = {
     const blacklist = (blacklistData && blacklistData[field]) || [];
 
     let rawResults = [];
+    if (field === 'truckNumber' || field === 'trackNumber') {
+      const qLower = String(query || '').toLowerCase();
+      if (isCloudEnabled()) {
+        const { data, error } = await getSupabase()
+          .from('challans')
+          .select('*')
+          .order('challan_date', { ascending: false })
+          .limit(300);
+        if (!error && Array.isArray(data)) {
+          const trucks = new Set();
+          data.forEach(r => {
+            const norm = normalizeChallanTruck({ ...r });
+            if (norm.truck_number && (!qLower || norm.truck_number.toLowerCase().includes(qLower))) {
+              trucks.add(norm.truck_number);
+            }
+          });
+          rawResults = [...trucks];
+        }
+      } else {
+        const rows = dbPrepare(`SELECT * FROM challans ORDER BY challan_date DESC LIMIT 300`).all();
+        const trucks = new Set();
+        rows.forEach(r => {
+          const norm = normalizeChallanTruck({ ...r });
+          if (norm.truck_number && (!qLower || norm.truck_number.toLowerCase().includes(qLower))) {
+            trucks.add(norm.truck_number);
+          }
+        });
+        rawResults = [...trucks];
+      }
+      return rawResults.filter(val => !blacklist.includes(val)).sort().slice(0, 15);
+    }
+
     if (isCloudEnabled()) {
       const { data, error } = await getSupabase()
         .from('challans')

@@ -204,11 +204,11 @@ const useStore = create((set, get) => ({
   })),
 
   // Challan Creation State (Persistent across modules)
-  challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', notes: '' },
+  challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' },
   challanItems: [],
   setChallanForm: (form) => set({ challanForm: form }),
   setChallanItems: (items) => set({ challanItems: items }),
-  clearChallan: () => set({ challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', notes: '' }, challanItems: [] }),
+  clearChallan: () => set({ challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' }, challanItems: [] }),
 
   // Issue Module State
   issueForm: { 

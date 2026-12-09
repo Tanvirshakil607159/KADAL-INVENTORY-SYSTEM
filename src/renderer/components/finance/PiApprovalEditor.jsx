@@ -3,6 +3,12 @@ import { Plus, Trash2, Save, X, PackageCheck, FileText, Search } from 'lucide-re
 import useStore from '../../store/useStore';
 import { CURRENCY_SYMBOLS, calcTotals, formatPoStyle } from './piApprovalUtils';
 import { stripColorFromDescription } from '../../../shared/pi-item-sync.mjs';
+import {
+  hasLeadingOrTrailingSpace,
+  findLeadingTrailingSpaceFields,
+  formatLeadingTrailingSpaceWarning,
+  describeSpacePosition,
+} from '../../../shared/order-style-purchase-validation.mjs';
 import PiOrderLoaderModal from './PiOrderLoaderModal';
 import PiItemPickerModal from './PiItemPickerModal';
 
@@ -33,7 +39,7 @@ export default function PiApprovalEditor({
   orderNumbers,
   purchaseNumbers
 }) {
-  const { addToast } = useStore();
+  const { addToast, showConfirm } = useStore();
   const [form, setForm] = useState(initialForm);
   const [error, setError] = useState('');
   const [orderModalOpen, setOrderModalOpen] = useState(false);
@@ -84,13 +90,13 @@ export default function PiApprovalEditor({
     const mapped = chosenItems.map(it => {
       const rate = Number(it.unit_price) || 0;
       const qty = Number(it.order_quantity) || Number(it.current_stock) || 1000;
-      const itPurch = it.purchase_no || it.purchaseNo || (mode === 'purchase' ? selectedPurchaseNo : '') || form.purchaseNumber || '';
+      const itPurch = String(it.purchase_no || it.purchaseNo || (mode === 'purchase' ? selectedPurchaseNo : '') || form.purchaseNumber || '').trim();
       return {
         itemId: it.id,
         itemCode: it.item_code || '',
         itemDescription: stripColorFromDescription(it.name),
         purchaseNo: itPurch,
-        poStyleNo: formatPoStyle(it),
+        poStyleNo: String(formatPoStyle(it) || '').trim(),
         quantity: qty,
         unit: (it.unit || 'PCS').toUpperCase(),
         unitPrice: rate
@@ -103,9 +109,7 @@ export default function PiApprovalEditor({
       const toAdd = mapped.filter(it => !existingIds.has(it.itemId));
       addedCount = toAdd.length;
       const nextPurchaseNumber = prev.purchaseNumber
-        || (mode === 'purchase' ? selectedPurchaseNo : '')
-        || chosenItems.find(it => it.purchase_no)?.purchase_no
-        || '';
+        || String((mode === 'purchase' ? selectedPurchaseNo : '') || chosenItems.find(it => it.purchase_no)?.purchase_no || '').trim();
       return {
         ...prev,
         purchaseNumber: nextPurchaseNumber,
@@ -122,7 +126,7 @@ export default function PiApprovalEditor({
 
   const handleSelectInventoryItem = (index, it) => {
     if (!it) return;
-    const itPurch = it.purchase_no || it.purchaseNo || it.purchase_number || it.purchaseNumber || form.purchaseNumber || '';
+    const itPurch = String(it.purchase_no || it.purchaseNo || it.purchase_number || it.purchaseNumber || form.purchaseNumber || '').trim();
     setForm(prev => ({
       ...prev,
       purchaseNumber: prev.purchaseNumber || itPurch || '',
@@ -136,7 +140,7 @@ export default function PiApprovalEditor({
           itemCode: it.item_code || '',
           itemDescription: it.name ? stripColorFromDescription(it.name) : stripColorFromDescription(item.itemDescription),
           purchaseNo: itPurch || item.purchaseNo || '',
-          poStyleNo: formatPoStyle(it) || item.poStyleNo || '',
+          poStyleNo: String(formatPoStyle(it) || item.poStyleNo || '').trim(),
           unit: (it.unit || 'PCS').toUpperCase(),
           quantity: qty,
           unitPrice: rate
@@ -156,7 +160,32 @@ export default function PiApprovalEditor({
   const totals = useMemo(() => calcTotals(form.items, form.currency), [form.items, form.currency]);
   const sym = form.currencySymbol || '$';
 
+  const warnSpacePopup = (offending) => {
+    if (!offending || offending.length === 0) return;
+    if (useStore.getState().confirmDialog) return;
+    showConfirm({
+      title: 'Extra Space Detected',
+      message: formatLeadingTrailingSpaceWarning(offending),
+      type: 'warning',
+      confirmText: 'OK, I Will Correct It',
+      hideCancel: true,
+    });
+  };
+
   const handleSave = () => {
+    const spaceChecks = [
+      { key: 'purchaseNumber', label: 'Purchase No', value: form.purchaseNumber || '' },
+    ];
+    (form.items || []).forEach((it, idx) => {
+      spaceChecks.push({ key: `row_${idx}_purchaseNo`, label: `Row #${idx + 1} Purchase No`, value: it.purchaseNo || '' });
+      spaceChecks.push({ key: `row_${idx}_poStyleNo`, label: `Row #${idx + 1} Order / Style`, value: it.poStyleNo || '' });
+    });
+    const offendingSpaces = findLeadingTrailingSpaceFields(spaceChecks);
+    if (offendingSpaces.length > 0) {
+      setError('Remove leading or trailing spaces in Order / Style / Purchase Number fields before saving.');
+      warnSpacePopup(offendingSpaces);
+      return;
+    }
     if (!form.piNumber.trim()) return setError('PI Number is required');
     if (!form.applicantName.trim()) return setError('Applicant Name is required');
     if (form.items.length === 0) return setError('Add at least one item');
@@ -200,7 +229,16 @@ export default function PiApprovalEditor({
         </div>
         <div className="form-group">
           <label className="form-label">Purchase No</label>
-          <input className="form-input" value={form.purchaseNumber} onChange={e => set('purchaseNumber', e.target.value)} />
+          <input
+            className={`form-input ${hasLeadingOrTrailingSpace(form.purchaseNumber || '') ? 'error' : ''}`}
+            value={form.purchaseNumber}
+            onChange={e => set('purchaseNumber', e.target.value)}
+            onBlur={e => {
+              if (hasLeadingOrTrailingSpace(e.target.value)) {
+                warnSpacePopup([{ key: 'purchaseNumber', label: 'Purchase No', value: e.target.value, position: describeSpacePosition(e.target.value) }]);
+              }
+            }}
+          />
         </div>
         <div className="form-group">
           <label className="form-label">Notes</label>
@@ -347,8 +385,32 @@ export default function PiApprovalEditor({
                     )}
                   </td>
                   <td><input className="form-input" style={cellInput} value={it.itemDescription} onChange={e => setItem(idx, 'itemDescription', e.target.value)} /></td>
-                  <td><input className="form-input" style={cellInput} value={it.purchaseNo} onChange={e => setItem(idx, 'purchaseNo', e.target.value)} /></td>
-                  <td><input className="form-input" style={cellInput} value={it.poStyleNo} onChange={e => setItem(idx, 'poStyleNo', e.target.value)} /></td>
+                  <td>
+                    <input
+                      className={`form-input ${hasLeadingOrTrailingSpace(it.purchaseNo || '') ? 'error' : ''}`}
+                      style={cellInput}
+                      value={it.purchaseNo}
+                      onChange={e => setItem(idx, 'purchaseNo', e.target.value)}
+                      onBlur={e => {
+                        if (hasLeadingOrTrailingSpace(e.target.value)) {
+                          warnSpacePopup([{ key: `row_${idx}_purchaseNo`, label: `Row #${idx + 1} Purchase No`, value: e.target.value, position: describeSpacePosition(e.target.value) }]);
+                        }
+                      }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      className={`form-input ${hasLeadingOrTrailingSpace(it.poStyleNo || '') ? 'error' : ''}`}
+                      style={cellInput}
+                      value={it.poStyleNo}
+                      onChange={e => setItem(idx, 'poStyleNo', e.target.value)}
+                      onBlur={e => {
+                        if (hasLeadingOrTrailingSpace(e.target.value)) {
+                          warnSpacePopup([{ key: `row_${idx}_poStyleNo`, label: `Row #${idx + 1} Order / Style`, value: e.target.value, position: describeSpacePosition(e.target.value) }]);
+                        }
+                      }}
+                    />
+                  </td>
                   <td><input type="number" min="0" step="any" className="form-input" style={cellInput} value={it.quantity} onChange={e => setItem(idx, 'quantity', e.target.value)} /></td>
                   <td><input className="form-input" style={cellInput} value={it.unit} onChange={e => setItem(idx, 'unit', e.target.value)} /></td>
                   <td><input type="number" min="0" step="any" className="form-input" style={cellInput} value={it.unitPrice} onChange={e => setItem(idx, 'unitPrice', e.target.value)} /></td>

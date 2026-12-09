@@ -127,6 +127,16 @@ const PdfGenerator = {
     const companyAddress = settings.company_address || '';
     const companyPhone = settings.company_phone || '';
 
+    let truckNo = challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber || '';
+    if (!truckNo && challan.notes) {
+      const m = String(challan.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+      if (m && m[1]) truckNo = m[1].trim();
+    }
+    truckNo = String(truckNo || '').trim();
+    const displayNotes = challan.notes
+      ? String(challan.notes).replace(/\s*\[(?:TRUCK_NO|TRACK_NO):[^\]]+\]\s*/gi, ' ').trim()
+      : '';
+
     // Generate Barcode/QR Code — encode clean, short verification URL for QR codes
     const format = settings.barcode_format === 'CODE128' ? 'CODE128' : 'QR';
     const baseUrl = (settings.public_web_url || 'https://kadal-inventory.web.app').trim().replace(/\/$/, '');
@@ -142,6 +152,9 @@ const PdfGenerator = {
       { text: `Date: ${new Date(challan.challan_date).toLocaleDateString('en-GB')}`, style: 'challanDate' },
       { text: `Status: ${challan.status}`, style: challan.status === 'CANCELLED' ? 'statusCancelled' : 'statusActive' },
     ];
+    if (truckNo) {
+      rightStack.push({ text: `Truck No: ${truckNo}`, style: 'challanDate', bold: true, color: '#111827' });
+    }
     if (challan.pi_number) {
       rightStack.push({ text: `Ref PI: ${challan.pi_number}`, style: 'challanDate', bold: true, color: '#4338ca' });
     }
@@ -220,6 +233,7 @@ const PdfGenerator = {
               [{ text: 'Delivered To:', style: 'label' }, { text: challan.receiver_name, style: 'value', bold: true }],
               [{ text: 'Contact:', style: 'label' }, { text: challan.receiver_contact || '-', style: 'value' }],
               [{ text: 'Address:', style: 'label' }, { text: challan.receiver_address || '-', style: 'value' }],
+              [{ text: 'Truck Number:', style: 'label' }, { text: truckNo || '-', style: 'value', bold: Boolean(truckNo) }],
             ],
           },
           layout: 'noBorders',
@@ -275,9 +289,9 @@ const PdfGenerator = {
         })(),
 
         // Notes
-        challan.notes ? { text: '', margin: [0, 15, 0, 0] } : {},
-        challan.notes ? { text: 'Notes:', style: 'label' } : {},
-        challan.notes ? { text: challan.notes, style: 'notes' } : {},
+        displayNotes ? { text: '', margin: [0, 15, 0, 0] } : {},
+        displayNotes ? { text: 'Notes:', style: 'label' } : {},
+        displayNotes ? { text: displayNotes, style: 'notes' } : {},
 
         // Cancel info
         challan.status === 'CANCELLED' ? { text: '', margin: [0, 15, 0, 0] } : {},

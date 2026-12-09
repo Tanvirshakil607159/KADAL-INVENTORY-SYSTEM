@@ -2,6 +2,7 @@ import { dayStartIso, dayEndIso } from '../utils/dateRange';
 import { getSupabase, isCloudEnabled } from './supabase-client';
 import { fetchMonthlyStockMovementSupabase } from '../../shared/monthly-stock-movement.mjs';
 import { stripColorFromDescription } from '../../shared/pi-item-sync.mjs';
+import { assertNoLeadingOrTrailingSpaces } from '../../shared/order-style-purchase-validation.mjs';
 import bcrypt from 'bcryptjs';
 import { inventoryApi, fetchAll } from './inventory-api';
 import { challansApi } from './challans-api';
@@ -164,7 +165,17 @@ async function stockMovementNeedsApproval(supabase, data) {
   }, user);
 }
 
+function assertWebItemOrderStylePurchase(data) {
+  if (!data) return;
+  assertNoLeadingOrTrailingSpaces([
+    { key: 'styleName', label: 'Style Name', value: data.styleName },
+    { key: 'purchaseNo', label: 'Purchase No', value: data.purchaseNo },
+    { key: 'orderNumber', label: 'Order Number', value: data.orderNumber },
+  ]);
+}
+
 async function createItemWithPolicy(data, { skipApproval = false } = {}) {
+  assertWebItemOrderStylePurchase(data);
   const supabase = getSupabase();
   const user = getWebUser();
   const role = user?.roleName || user?.role_name;
@@ -182,6 +193,7 @@ async function createItemWithPolicy(data, { skipApproval = false } = {}) {
 }
 
 async function updateItemWithPolicy(id, data, { skipApproval = false } = {}) {
+  assertWebItemOrderStylePurchase(data);
   const supabase = getSupabase();
   const user = getWebUser();
   if (!skipApproval && !isAdminUser(user)) {
@@ -663,6 +675,55 @@ export const webBridge = {
     getByNumber: (number) => wrap(() => challansApi.getByNumber(number)),
     create: (data) => wrap(() => createChallanWithPolicy(data)),
     getNextNumber: () => wrap(challansApi.getNextNumber),
+    getFieldSuggestions: (field, query = '') => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return [];
+      const validFields = { receiverName: 'receiver_name', receiverContact: 'receiver_contact', receiverAddress: 'receiver_address', truckNumber: 'truck_number', trackNumber: 'truck_number', notes: 'notes' };
+      const dbField = validFields[field];
+      if (!dbField) return [];
+      let blacklist = [];
+      try {
+        const raw = await getSettingValue(supabase, 'suggestion_blacklist');
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : (raw || {});
+        blacklist = parsed?.[field] || [];
+      } catch (e) {}
+      if (field === 'truckNumber' || field === 'trackNumber') {
+        const qLower = String(query || '').toLowerCase();
+        const { data } = await supabase.from('challans').select('*').order('challan_date', { ascending: false }).limit(300);
+        const trucks = new Set();
+        (data || []).forEach(r => {
+          let tr = r.truck_number || r.track_number || '';
+          if (!tr && r.notes) {
+            const m = String(r.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+            if (m && m[1]) tr = m[1].trim();
+          }
+          if (tr && (!qLower || tr.toLowerCase().includes(qLower))) trucks.add(tr);
+        });
+        return [...trucks].filter(v => !blacklist.includes(v)).sort().slice(0, 15);
+      }
+      const { data, error } = await supabase
+        .from('challans')
+        .select(dbField)
+        .ilike(dbField, `%${query}%`)
+        .not(dbField, 'is', null)
+        .neq(dbField, '')
+        .limit(30);
+      if (error) return [];
+      return [...new Set((data || []).map(r => r[dbField]))].filter(v => !blacklist.includes(v)).sort().slice(0, 15);
+    }),
+    deleteSuggestion: (field, value) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return false;
+      const raw = await getSettingValue(supabase, 'suggestion_blacklist');
+      let blacklist = {};
+      try { blacklist = typeof raw === 'string' ? JSON.parse(raw) : (raw || {}); } catch (e) { blacklist = {}; }
+      if (!blacklist[field]) blacklist[field] = [];
+      if (!blacklist[field].includes(value)) {
+        blacklist[field].push(value);
+        await supabase.from('settings').upsert({ key: 'suggestion_blacklist', value: JSON.stringify(blacklist), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+      }
+      return true;
+    }),
     cancel: (id, reason) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) throw new Error('Supabase not configured');

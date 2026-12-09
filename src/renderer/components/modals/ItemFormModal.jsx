@@ -1,9 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import useStore from '../../store/useStore';
 import SuggestionInput from '../ui/SuggestionInput';
+import {
+  hasLeadingOrTrailingSpace,
+  findLeadingTrailingSpaceFields,
+  formatLeadingTrailingSpaceWarning,
+  describeSpacePosition,
+} from '../../../shared/order-style-purchase-validation.mjs';
 
 export default function ItemFormModal({ data, onSaved }) {
-  const { addToast, closeModal, setModalMinimized, modal, categories, suppliers, units, user } = useStore();
+  const { addToast, closeModal, setModalMinimized, modal, categories, suppliers, units, user, showConfirm } = useStore();
   const { item, buyers, distinctValues } = data;
   const isMinimized = modal?.isMinimized;
   
@@ -104,7 +110,39 @@ export default function ItemFormModal({ data, onSaved }) {
     return Object.keys(e).length === 0;
   };
 
+  const warnSpacePopup = (offending) => {
+    if (!offending || offending.length === 0) return;
+    if (useStore.getState().confirmDialog) return;
+    showConfirm({
+      title: 'Extra Space Detected',
+      message: formatLeadingTrailingSpaceWarning(offending),
+      type: 'warning',
+      confirmText: 'OK, I Will Correct It',
+      hideCancel: true,
+    });
+  };
+
+  const handleCheckBlurSpace = (key, label, val) => {
+    if (!hasLeadingOrTrailingSpace(val)) return;
+    setErrors(prev => ({ ...prev, [key]: 'Space before or after is not allowed' }));
+    warnSpacePopup([{ key, label, value: val, position: describeSpacePosition(val) }]);
+  };
+
   const handleSave = async () => {
+    const spacedFields = findLeadingTrailingSpaceFields([
+      { key: 'styleName', label: 'Style Name', value: form.styleName },
+      { key: 'purchaseNo', label: 'Purchase No', value: form.purchaseNo },
+      { key: 'orderNumber', label: 'Order Number', value: form.orderNumber },
+    ]);
+    if (spacedFields.length > 0) {
+      setErrors(prev => {
+        const next = { ...prev };
+        spacedFields.forEach(f => { next[f.key] = 'Space before or after is not allowed'; });
+        return next;
+      });
+      warnSpacePopup(spacedFields);
+      return;
+    }
     if (!validate()) return;
     setSaving(true);
     try {
@@ -242,19 +280,31 @@ export default function ItemFormModal({ data, onSaved }) {
             <SuggestionInput
               label="Style Name"
               value={form.styleName}
-              onChange={v => set('styleName', v)}
+              onChange={v => {
+                set('styleName', v);
+                if (!hasLeadingOrTrailingSpace(v) && errors.styleName === 'Space before or after is not allowed') {
+                  setErrors(prev => ({ ...prev, styleName: undefined }));
+                }
+              }}
+              onBlurValue={v => handleCheckBlurSpace('styleName', 'Style Name', v)}
               suggestions={dvList.styles}
               placeholder="Style Name"
-              error={errors.styleName}
+              error={hasLeadingOrTrailingSpace(form.styleName) ? 'Space before or after is not allowed' : errors.styleName}
               required
             />
             <SuggestionInput
               label="Purchase No"
               value={form.purchaseNo}
-              onChange={v => set('purchaseNo', v)}
+              onChange={v => {
+                set('purchaseNo', v);
+                if (!hasLeadingOrTrailingSpace(v) && errors.purchaseNo === 'Space before or after is not allowed') {
+                  setErrors(prev => ({ ...prev, purchaseNo: undefined }));
+                }
+              }}
+              onBlurValue={v => handleCheckBlurSpace('purchaseNo', 'Purchase No', v)}
               suggestions={dvList.purchases}
               placeholder="Purchase No"
-              error={errors.purchaseNo}
+              error={hasLeadingOrTrailingSpace(form.purchaseNo) ? 'Space before or after is not allowed' : errors.purchaseNo}
               required
             />
           </div>
@@ -262,10 +312,16 @@ export default function ItemFormModal({ data, onSaved }) {
             <SuggestionInput
               label="Order Number"
               value={form.orderNumber}
-              onChange={v => set('orderNumber', v)}
+              onChange={v => {
+                set('orderNumber', v);
+                if (!hasLeadingOrTrailingSpace(v) && errors.orderNumber === 'Space before or after is not allowed') {
+                  setErrors(prev => ({ ...prev, orderNumber: undefined }));
+                }
+              }}
+              onBlurValue={v => handleCheckBlurSpace('orderNumber', 'Order Number', v)}
               suggestions={dvList.orders}
               placeholder="Order Number"
-              error={errors.orderNumber}
+              error={hasLeadingOrTrailingSpace(form.orderNumber) ? 'Space before or after is not allowed' : errors.orderNumber}
               required
             />
             <div className="form-group">

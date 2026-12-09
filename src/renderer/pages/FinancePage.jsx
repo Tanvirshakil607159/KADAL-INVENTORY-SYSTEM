@@ -14,6 +14,12 @@ import PiOrderLoaderModal from '../components/finance/PiOrderLoaderModal';
 import PiItemPickerModal from '../components/finance/PiItemPickerModal';
 import { formatPoStyle } from '../components/finance/piApprovalUtils';
 import { stripColorFromDescription } from '../../shared/pi-item-sync.mjs';
+import {
+  hasLeadingOrTrailingSpace,
+  findLeadingTrailingSpaceFields,
+  formatLeadingTrailingSpaceWarning,
+  describeSpacePosition,
+} from '../../shared/order-style-purchase-validation.mjs';
 
 export default function FinancePage() {
   const { addToast, user, showConfirm, currentPage, activeTabId } = useStore();
@@ -332,7 +338,7 @@ export default function FinancePage() {
 
   const handleSelectInventoryItem = (index, it) => {
     if (!it) return;
-    const itPurch = it.purchase_no || it.purchaseNo || it.purchase_number || it.purchaseNumber || purchaseNumber || '';
+    const itPurch = String(it.purchase_no || it.purchaseNo || it.purchase_number || it.purchaseNumber || purchaseNumber || '').trim();
     setPiItems(prev => prev.map((item, idx) => {
       if (idx !== index) return item;
       const rate = Number(it.unit_price) || 0;
@@ -343,7 +349,7 @@ export default function FinancePage() {
         itemCode: it.item_code || '',
         itemDescription: it.name ? stripColorFromDescription(it.name) : stripColorFromDescription(item.itemDescription),
         purchaseNo: itPurch || item.purchaseNo || '',
-        poStyleNo: formatPoStyle(it) || item.poStyleNo || '',
+        poStyleNo: String(formatPoStyle(it) || item.poStyleNo || '').trim(),
         unit: (it.unit || 'PCS').toUpperCase(),
         unitPrice: rate,
         totalAmount: Number((qty * rate).toFixed(2))
@@ -411,6 +417,18 @@ export default function FinancePage() {
     else setCurrencySymbol(curr);
   };
 
+  const warnPiSpacePopup = useCallback((offending) => {
+    if (!offending || offending.length === 0) return;
+    if (useStore.getState().confirmDialog) return;
+    showConfirm({
+      title: 'Extra Space Detected',
+      message: formatLeadingTrailingSpaceWarning(offending),
+      type: 'warning',
+      confirmText: 'OK, I Will Correct It',
+      hideCancel: true,
+    });
+  }, [showConfirm]);
+
   // Submit / Save Proforma Invoice
   const handleSavePi = async (initialStatus = 'APPROVED') => {
     if (!applicantName.trim()) {
@@ -423,6 +441,20 @@ export default function FinancePage() {
     }
     if (piItems.length === 0) {
       addToast('error', 'Please add at least one item to the Proforma Invoice');
+      return;
+    }
+
+    const spaceChecks = [
+      { key: 'purchaseNumber', label: 'Purchase Number', value: purchaseNumber },
+    ];
+    piItems.forEach((it, idx) => {
+      if (it.isReadOnly) return;
+      spaceChecks.push({ key: `row_${idx}_purchaseNo`, label: `Row #${idx + 1} Purchase No.`, value: it.purchaseNo || '' });
+      spaceChecks.push({ key: `row_${idx}_poStyleNo`, label: `Row #${idx + 1} Order & Style No.`, value: it.poStyleNo || '' });
+    });
+    const offendingSpaces = findLeadingTrailingSpaceFields(spaceChecks);
+    if (offendingSpaces.length > 0) {
+      warnPiSpacePopup(offendingSpaces);
       return;
     }
 
@@ -1532,9 +1564,14 @@ export default function FinancePage() {
                                 type="text"
                                 value={item.purchaseNo || ''}
                                 onChange={e => handleUpdateItemField(idx, 'purchaseNo', e.target.value)}
+                                onBlur={e => {
+                                  if (!item.isReadOnly && hasLeadingOrTrailingSpace(e.target.value)) {
+                                    warnPiSpacePopup([{ key: `row_${idx}_purchaseNo`, label: `Row #${idx + 1} Purchase No.`, value: e.target.value, position: describeSpacePosition(e.target.value) }]);
+                                  }
+                                }}
                                 disabled={item.isReadOnly}
                                 placeholder="e.g. KAD#01849/2026"
-                                style={{ width: '100%', padding: '5px 8px', borderRadius: 4, border: '1px solid var(--border)', fontSize: 12, background: item.isReadOnly ? 'var(--bg-card)' : 'var(--bg-base)', color: 'inherit' }}
+                                style={{ width: '100%', padding: '5px 8px', borderRadius: 4, border: `1px solid ${!item.isReadOnly && hasLeadingOrTrailingSpace(item.purchaseNo || '') ? 'var(--danger, #ef4444)' : 'var(--border)'}`, fontSize: 12, background: item.isReadOnly ? 'var(--bg-card)' : 'var(--bg-base)', color: 'inherit' }}
                               />
                             </td>
                             <td style={{ padding: '8px 10px' }}>
@@ -1542,9 +1579,14 @@ export default function FinancePage() {
                                 type="text"
                                 value={item.poStyleNo || ''}
                                 onChange={e => handleUpdateItemField(idx, 'poStyleNo', e.target.value)}
+                                onBlur={e => {
+                                  if (!item.isReadOnly && hasLeadingOrTrailingSpace(e.target.value)) {
+                                    warnPiSpacePopup([{ key: `row_${idx}_poStyleNo`, label: `Row #${idx + 1} Order & Style No.`, value: e.target.value, position: describeSpacePosition(e.target.value) }]);
+                                  }
+                                }}
                                 disabled={item.isReadOnly}
                                 placeholder="Order: ... / Style: ..."
-                                style={{ width: '100%', padding: '5px 8px', borderRadius: 4, border: '1px solid var(--border)', fontSize: 12, background: item.isReadOnly ? 'var(--bg-card)' : 'var(--bg-base)', color: 'inherit' }}
+                                style={{ width: '100%', padding: '5px 8px', borderRadius: 4, border: `1px solid ${!item.isReadOnly && hasLeadingOrTrailingSpace(item.poStyleNo || '') ? 'var(--danger, #ef4444)' : 'var(--border)'}`, fontSize: 12, background: item.isReadOnly ? 'var(--bg-card)' : 'var(--bg-base)', color: 'inherit' }}
                               />
                             </td>
                             <td style={{ padding: '8px 10px', textAlign: 'right' }}>

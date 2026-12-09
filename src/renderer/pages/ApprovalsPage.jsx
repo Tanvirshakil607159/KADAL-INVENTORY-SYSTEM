@@ -772,6 +772,7 @@ export default function ApprovalsPage() {
               {renderProperty('Receiver', safeData.receiverName)}
               {renderProperty('Contact', safeData.receiverContact)}
               {renderProperty('Address', safeData.receiverAddress)}
+              {renderProperty('Truck Number', safeData.truckNumber || safeData.truck_number || safeData.trackNumber || safeData.track_number || '-')}
               {renderProperty('Date', safeData.challanDate ? new Date(safeData.challanDate).toLocaleDateString() : 'Today')}
             </div>
             <div className="table-wrapper" style={{ maxHeight: 300, border: '1px solid var(--border)' }}>

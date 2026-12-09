@@ -14,9 +14,13 @@ export default function ConfirmDialog() {
             <AlertTriangle size={24} />
           </div>
           <h3 className="confirm-title">{confirmDialog.title || 'Are you sure?'}</h3>
-          <p className="confirm-message">{confirmDialog.message}</p>
+          <p className="confirm-message" style={{ whiteSpace: 'pre-line', textAlign: confirmDialog.hideCancel ? 'left' : undefined }}>{confirmDialog.message}</p>
           <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
-            <button className="btn btn-outline" onClick={() => closeConfirm(false)}>Cancel</button>
+            {!confirmDialog.hideCancel && (
+              <button className="btn btn-outline" onClick={() => closeConfirm(false)}>
+                {confirmDialog.cancelText || 'Cancel'}
+              </button>
+            )}
             <button className={`btn btn-${confirmDialog.type || 'danger'}`} onClick={() => closeConfirm(true)}>
               {confirmDialog.confirmText || 'Confirm'}
             </button>

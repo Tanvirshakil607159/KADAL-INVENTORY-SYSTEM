@@ -196,6 +196,7 @@ const ApprovalService = {
           receiverName: data.receiverName,
           receiverContact: data.receiverContact,
           receiverAddress: data.receiverAddress,
+          truckNumber: data.truckNumber || data.truck_number || data.trackNumber || data.track_number || null,
           notes: `[REJECTED] ${notes || 'No reason provided'}`,
           challanDate: new Date().toISOString(),
           createdBy: request.requested_by,

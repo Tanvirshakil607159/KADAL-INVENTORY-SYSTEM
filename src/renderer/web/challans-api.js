@@ -2,6 +2,35 @@ import { dayStartIso, dayEndIso } from '../utils/dateRange';
 import { syncTiersToStock } from './tier-sync';
 import { getSupabase } from './supabase-client';
 
+function stripTruckTag(notes) {
+  if (!notes) return null;
+  const cleaned = String(notes).replace(/\s*\[(?:TRUCK_NO|TRACK_NO):[^\]]+\]\s*/gi, ' ').trim();
+  return cleaned || null;
+}
+
+export function encodeChallanNotesWithTruck(notes, truckNumber) {
+  const cleanNotes = stripTruckTag(notes) || '';
+  const cleanTruck = String(truckNumber || '').replace(/[\[\]\r\n]/g, '').trim();
+  if (!cleanTruck) return cleanNotes || null;
+  const tag = `[TRUCK_NO:${cleanTruck}]`;
+  return cleanNotes ? `${cleanNotes} ${tag}` : tag;
+}
+
+export function normalizeChallanTruck(record) {
+  if (!record) return record;
+  let truck = record.truck_number || record.truckNumber || record.track_number || record.trackNumber || '';
+  if (!truck && record.notes) {
+    const match = String(record.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+    if (match && match[1]) truck = match[1].trim();
+  }
+  const cleanTruck = String(truck || '').trim() || null;
+  record.truck_number = cleanTruck;
+  record.truckNumber = cleanTruck;
+  record.track_number = cleanTruck;
+  record.notes = stripTruckTag(record.notes);
+  return record;
+}
+
 export const challansApi = {
   getAll: async (filters = {}) => {
     const supabase = getSupabase();
@@ -25,6 +54,7 @@ export const challansApi = {
     if (error) throw error;
     if (data) {
       data.forEach(d => {
+        normalizeChallanTruck(d);
         d.created_by_name = d.created_by_user?.full_name;
         d.cancelled_by_name = d.cancelled_by_user?.full_name;
         const ci = d.challan_items || [];
@@ -42,6 +72,7 @@ export const challansApi = {
         return data.filter(d => 
           (d.challan_number && d.challan_number.toLowerCase().includes(s)) ||
           (d.receiver_name && d.receiver_name.toLowerCase().includes(s)) ||
+          (d.truck_number && d.truck_number.toLowerCase().includes(s)) ||
           (d.buyer_names && d.buyer_names.toLowerCase().includes(s)) ||
           (d.item_names && d.item_names.toLowerCase().includes(s)) ||
           (d.style_names && d.style_names.toLowerCase().includes(s)) ||
@@ -61,6 +92,7 @@ export const challansApi = {
     `).eq('id', id).single();
     if (error) throw error;
     if (data) {
+      normalizeChallanTruck(data);
       data.created_by_name = data.created_by_user?.full_name;
       data.cancelled_by_name = data.cancelled_by_user?.full_name;
       data.items = (data.items || []).map(ci => {
@@ -95,6 +127,7 @@ export const challansApi = {
     if (error) throw error;
     if (!challan) return null;
 
+    normalizeChallanTruck(challan);
     challan.created_by_name = challan.created_by_user?.full_name;
     challan.cancelled_by_name = challan.cancelled_by_user?.full_name;
 
@@ -178,14 +211,15 @@ export const challansApi = {
 
     // 1. Create challan (number allocated here, same format as the desktop app)
     let challanNumber = data.challanNumber || await challansApi.getNextNumber();
+    const rawTruck = String(data.truckNumber ?? data.truck_number ?? data.trackNumber ?? data.track_number ?? '').replace(/[\[\]\r\n]/g, '').trim() || null;
+    const encodedNotes = encodeChallanNotesWithTruck(data.notes, rawTruck);
     const challanInsert = {
       challan_number: challanNumber,
       challan_date: data.challanDate || new Date().toISOString(),
       receiver_name: data.receiverName,
       receiver_contact: data.receiverContact || null,
       receiver_address: data.receiverAddress || null,
-      notes: data.notes || null,
-      total_items: data.items.length,
+      notes: encodedNotes || null,
       status: 'ACTIVE'
     };
     if (linkedPiId) {

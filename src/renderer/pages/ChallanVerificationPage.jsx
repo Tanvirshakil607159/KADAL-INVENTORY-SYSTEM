@@ -153,6 +153,9 @@ export default function ChallanVerificationPage({ challanNumber }) {
         { text: `Date: ${new Date(challan.challan_date).toLocaleDateString('en-GB')}`, style: 'challanDate' },
         { text: `Status: ${challan.status}`, style: challan.status === 'CANCELLED' ? 'statusCancelled' : 'statusActive' },
       ];
+      if (challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber) {
+        rightStack.push({ text: `Truck No: ${challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber}`, style: 'challanDate', bold: true, color: '#111827' });
+      }
 
       if (barcodeSvg) {
         rightStack.push({
@@ -219,6 +222,7 @@ export default function ChallanVerificationPage({ challanNumber }) {
                 [{ text: 'Delivered To:', style: 'label' }, { text: challan.receiver_name, style: 'value', bold: true }],
                 [{ text: 'Contact:', style: 'label' }, { text: challan.receiver_contact || '-', style: 'value' }],
                 [{ text: 'Address:', style: 'label' }, { text: challan.receiver_address || '-', style: 'value' }],
+                [{ text: 'Truck Number:', style: 'label' }, { text: challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber || '-', style: 'value', bold: Boolean(challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber) }],
               ],
             },
             layout: 'noBorders',
@@ -487,6 +491,10 @@ export default function ChallanVerificationPage({ challanNumber }) {
             <div className="details-row">
               <span className="details-label"><MapPin size={12} /> Address</span>
               <span className="details-value">{challan.receiver_address || '-'}</span>
+            </div>
+            <div className="details-row">
+              <span className="details-label"><Hash size={12} /> Truck Number</span>
+              <span className="details-value">{challan.truck_number || challan.truckNumber || challan.track_number || challan.trackNumber || '-'}</span>
             </div>
             <div className="details-row">
               <span className="details-label"><Calendar size={12} /> Created</span>

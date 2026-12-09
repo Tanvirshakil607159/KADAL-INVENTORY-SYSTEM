@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 
-export default function SuggestionInput({ label, value, onChange, suggestions, field, placeholder, disabled, onDelete, error, required }) {
+export default function SuggestionInput({ label, value, onChange, onBlurValue, suggestions, field, placeholder, disabled, onDelete, error, required }) {
   const [show, setShow] = useState(false);
   const [filtered, setFiltered] = useState([]);
   const [isFocused, setIsFocused] = useState(false);
@@ -37,10 +37,12 @@ export default function SuggestionInput({ label, value, onChange, suggestions, f
             setShow(true);
             setIsFocused(true);
           }}
-          onBlur={() => {
+          onBlur={(e) => {
+            const currentVal = e.target.value;
             setTimeout(() => {
               setShow(false);
               setIsFocused(false);
+              if (onBlurValue) onBlurValue(currentVal);
             }, 200);
           }}
           placeholder={placeholder}

@@ -351,6 +351,15 @@ function runMigrations(db) {
     db.run("INSERT INTO _migrations (name) VALUES ('039-add-approver-tracking')");
     console.log('[DB] Migration 039-add-approver-tracking applied successfully');
   }
+
+  // NEW MIGRATION: 040-add-track-number-to-challans
+  const applied40 = db.exec("SELECT * FROM _migrations WHERE name = '040-add-track-number-to-challans'");
+  if (applied40.length === 0 || applied40[0].values.length === 0) {
+    console.log('[DB] Running migration: 040-add-track-number-to-challans');
+    applyFortiethMigration(db);
+    db.run("INSERT INTO _migrations (name) VALUES ('040-add-track-number-to-challans')");
+    console.log('[DB] Migration 040-add-track-number-to-challans applied successfully');
+  }
 }
 
 // Warehouse transfers log a 'TRANSFER' stock transaction, but the original table only allowed
@@ -1257,5 +1266,10 @@ function applyThirtyNinthMigration(db) {
   try { db.run(`ALTER TABLE approvals ADD COLUMN approved_by INTEGER REFERENCES users(id)`); } catch (e) {}
   try { db.run(`ALTER TABLE approvals ADD COLUMN approved_by_name TEXT`); } catch (e) {}
   try { db.run(`ALTER TABLE approvals ADD COLUMN decided_at DATETIME`); } catch (e) {}
+}
+
+function applyFortiethMigration(db) {
+  try { db.run(`ALTER TABLE challans ADD COLUMN truck_number TEXT`); } catch (e) {}
+  try { db.run(`ALTER TABLE challans ADD COLUMN track_number TEXT`); } catch (e) {}
 }
 

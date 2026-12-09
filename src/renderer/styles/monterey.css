@@ -76,7 +76,9 @@ body::before, #root::before, #root::after { display: none; }
 .sidebar::after { display: none; }
 .sidebar-brand { display: flex; align-items: center; gap: 8px; min-height: 91px; padding: 22px 20px 16px; text-align: left; border: 0; }
 .brand-link { display: flex; align-items: center; gap: 10px; border: 0; background: none; color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; }
-.brand-mark { display: grid; place-items: center; width: 39px; height: 39px; border-radius: 11px; background: linear-gradient(145deg,#9d8be9,#6452b5); color: #fff; border: 1px solid #ffffff30; box-shadow: inset 0 1px 1px #ffffff40, 0 2px 4px #00000019; }
+.brand-mark { display: grid; place-items: center; width: 42px; height: 42px; flex-shrink: 0; border-radius: 50%; background: transparent; border: 0; box-shadow: none; overflow: hidden; filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.25)); }
+.brand-mark-logo { width: 100%; height: 100%; object-fit: contain; display: block; }
+.desktop-app-logo { width: 18px; height: 18px; object-fit: contain; border-radius: 50%; display: block; flex-shrink: 0; }
 .brand-link strong { display: block; font-size: 19px; font-weight: 700; letter-spacing: .4px; }
 .brand-dot { display: none; }
 .brand-link small { display: block; color: var(--text-secondary); font-size: 9px; margin-top: 2px; }

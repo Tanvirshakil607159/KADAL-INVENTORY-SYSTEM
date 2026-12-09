@@ -34,6 +34,7 @@ export default function ChallanPage() {
   const [challanNumber, setChallanNumber] = useState('...');
   const [addressSuggestions, setAddressSuggestions] = useState([]);
   const [contactSuggestions, setContactSuggestions] = useState([]);
+  const [truckSuggestions, setTruckSuggestions] = useState([]);
   const [availablePis, setAvailablePis] = useState([]);
   const [selectedPiId, setSelectedPiId] = useState(challanForm?.piId || '');
 
@@ -107,7 +108,7 @@ export default function ChallanPage() {
     try {
       // Parallelize all fetches for maximum speed while maintaining individual resilience
       const [
-        itemsRes, dvRes, settingsRes, numberRes, recipientsRes, approvalsRes, addrRes, contRes, pisRes
+        itemsRes, dvRes, settingsRes, numberRes, recipientsRes, approvalsRes, addrRes, contRes, truckRes, pisRes
       ] = await Promise.all([
         window.kadal.items.getAll().catch(e => ({ success: false, error: e })),
         window.kadal.items.getDistinctValues().catch(e => ({ success: false, error: e })),
@@ -117,6 +118,7 @@ export default function ChallanPage() {
         window.kadal.approvals.getAll({ status: 'PENDING' }).catch(e => ({ success: false, error: e })),
         window.kadal.challans.getFieldSuggestions('receiverAddress').catch(e => ({ success: false, error: e })),
         window.kadal.challans.getFieldSuggestions('receiverContact').catch(e => ({ success: false, error: e })),
+        window.kadal.challans.getFieldSuggestions('truckNumber').catch(e => ({ success: false, error: e })),
         window.kadal.finance?.getAll({ type: 'pi' }).catch(e => ({ success: false, error: e }))
       ]);
 
@@ -127,6 +129,7 @@ export default function ChallanPage() {
       if (recipientsRes?.success) setRecipients(recipientsRes.data || []);
       if (addrRes?.success) setAddressSuggestions(addrRes.data || []);
       if (contRes?.success) setContactSuggestions(contRes.data || []);
+      if (truckRes?.success) setTruckSuggestions(truckRes.data || []);
 
       if (pisRes?.success || Array.isArray(pisRes)) {
         const rawPis = pisRes?.data || pisRes || [];
@@ -375,6 +378,7 @@ export default function ChallanPage() {
     if (res.success) {
       if (field === 'receiverAddress') setAddressSuggestions(prev => prev.filter(v => v !== value));
       if (field === 'receiverContact') setContactSuggestions(prev => prev.filter(v => v !== value));
+      if (field === 'truckNumber') setTruckSuggestions(prev => prev.filter(v => v !== value));
       addToast('success', 'Suggestion removed');
     } else {
       addToast('error', res.error || 'Failed to remove suggestion');
@@ -420,6 +424,7 @@ export default function ChallanPage() {
               <h3 style={{ color: '#6366f1', fontSize: 16 }}>DELIVERY CHALLAN</h3>
               <p>No: {challanNumber}</p>
               <p>Date: {new Date().toLocaleDateString('en-GB')}</p>
+              {challanForm?.truckNumber && <p style={{ fontWeight: 600 }}>Truck No: {challanForm.truckNumber}</p>}
               {selectedPi && <p style={{ fontWeight: 600, color: 'var(--primary)', margin: '4px 0 0 0' }}>Ref PI: {selectedPi.pi_number}</p>}
             </div>
           </div>
@@ -427,6 +432,7 @@ export default function ChallanPage() {
             <p><strong>To:</strong> {challanForm?.receiverName}</p>
             {challanForm?.receiverContact && <p>Contact: {challanForm.receiverContact}</p>}
             {challanForm?.receiverAddress && <p>Address: {challanForm.receiverAddress}</p>}
+            <p><strong>Truck Number:</strong> {challanForm?.truckNumber || '-'}</p>
           </div>
           {/* Column & Row Resizing Toolbar */}
           <div className="table-resize-toolbar no-print">
@@ -717,16 +723,30 @@ export default function ChallanPage() {
           />
         </div>
 
-        <SuggestionInput 
-          label="Delivery Address"
-          value={challanForm?.receiverAddress}
-          onChange={v => set('receiverAddress', v)}
-          suggestions={addressSuggestions}
-          field="receiverAddress"
-          placeholder="Full address"
-          disabled={user?.permissions?.challan !== 'rw'}
-          onDelete={deleteSuggestion}
-        />
+        <div className="form-row">
+          <div style={{ flex: 1.5 }}>
+            <SuggestionInput 
+              label="Delivery Address"
+              value={challanForm?.receiverAddress}
+              onChange={v => set('receiverAddress', v)}
+              suggestions={addressSuggestions}
+              field="receiverAddress"
+              placeholder="Full address"
+              disabled={user?.permissions?.challan !== 'rw'}
+              onDelete={deleteSuggestion}
+            />
+          </div>
+          <SuggestionInput
+            label="Truck Number"
+            value={challanForm?.truckNumber}
+            onChange={v => set('truckNumber', v)}
+            suggestions={truckSuggestions}
+            field="truckNumber"
+            placeholder="Enter Truck Number..."
+            disabled={user?.permissions?.challan !== 'rw'}
+            onDelete={deleteSuggestion}
+          />
+        </div>
 
         <div className="challan-items-section">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>

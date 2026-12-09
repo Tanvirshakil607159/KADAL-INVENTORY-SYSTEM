@@ -1583,7 +1583,7 @@ input:-webkit-autofill:active {
    CONFIRM DIALOG
    ══════════════════════════════════════════════════════════ */
 
-.confirm-overlay { z-index: 1100; }
+.confirm-overlay { z-index: 2500; }
 .confirm-icon {
   width: 44px; height: 44px;
   border-radius: var(--radius-full);
