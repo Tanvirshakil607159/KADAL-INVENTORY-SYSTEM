@@ -1,5 +1,11 @@
 const { dbPrepare, dbTransaction, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const {
+  isSubcontractChallan,
+  encodeSubcontractText,
+  stripSubcontractTags,
+  matchesScope,
+} = require('../../../shared/subcontract-utils');
 
 // Sequence part of "<prefix>-<yyyymmdd>-<seq>[-REJ]". Reading what follows the known head keeps
 // prefixes that themselves contain hyphens (e.g. "KA-CH") working.
@@ -11,29 +17,37 @@ function seqAfterPrefix(number, head) {
 function stripTruckTag(notes) {
   if (!notes) return null;
   const cleaned = String(notes).replace(/\s*\[TRU?CK_NO:[^\]]+\]\s*/gi, ' ').replace(/\s*\[TRACK_NO:[^\]]+\]\s*/gi, ' ').trim();
-  return cleaned || null;
+  return stripSubcontractTags(cleaned);
 }
 
-function encodeChallanNotesWithTruck(notes, truckNumber) {
+function encodeChallanNotesWithTruck(notes, truckNumber, isSubcontract = false) {
   const cleanNotes = stripTruckTag(notes) || '';
   const cleanTruck = String(truckNumber || '').replace(/[\[\]\r\n]/g, '').trim();
-  if (!cleanTruck) return cleanNotes || null;
-  const tag = `[TRUCK_NO:${cleanTruck}]`;
-  return cleanNotes ? `${cleanNotes} ${tag}` : tag;
+  let combined = cleanNotes;
+  if (cleanTruck) {
+    const tag = `[TRUCK_NO:${cleanTruck}]`;
+    combined = combined ? `${combined} ${tag}` : tag;
+  }
+  return encodeSubcontractText(combined, isSubcontract);
 }
 
 function normalizeChallanTruck(record) {
   if (!record) return record;
+  const rawNotes = record._raw_notes !== undefined ? record._raw_notes : record.notes;
+  const isSub = isSubcontractChallan({ ...record, _raw_notes: rawNotes });
   let truck = record.truck_number || record.truckNumber || record.track_number || record.trackNumber || '';
-  if (!truck && record.notes) {
-    const match = String(record.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+  if (!truck && rawNotes) {
+    const match = String(rawNotes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
     if (match && match[1]) truck = match[1].trim();
   }
   const cleanTruck = String(truck || '').trim() || null;
+  record._raw_notes = rawNotes;
+  record.is_subcontract = isSub;
+  record.isSubcontract = isSub;
   record.truck_number = cleanTruck;
   record.truckNumber = cleanTruck;
   record.track_number = cleanTruck;
-  record.notes = stripTruckTag(record.notes);
+  record.notes = stripTruckTag(rawNotes);
   return record;
 }
 
@@ -70,7 +84,7 @@ const ChallansRepo = {
           order_numbers: [...new Set(ci.map(item => item.items?.order_number).filter(Boolean))].join(', '),
           purchase_nos: [...new Set(ci.map(item => item.items?.purchase_no).filter(Boolean))].join(', ')
         });
-      });
+      }).filter(c => matchesScope(c.is_subcontract, filters));
 
       // In-memory filtering for deep joins
       if (filters.search || filters.styleName || filters.orderNumber || filters.purchaseNo || filters.buyerName) {
@@ -164,7 +178,9 @@ const ChallansRepo = {
       FROM challans c 
       LEFT JOIN users u ON c.created_by = u.id 
       LEFT JOIN proforma_invoices pi ON c.pi_id = pi.id
-      ${w} ORDER BY c.challan_date DESC LIMIT ${limit}`).all(...params).map(r => normalizeChallanTruck(r));
+      ${w} ORDER BY c.challan_date DESC LIMIT ${limit}`).all(...params)
+      .map(r => normalizeChallanTruck(r))
+      .filter(c => matchesScope(c.is_subcontract, filters));
   },
 
   async getDetailedHistory(filters = {}) {
@@ -252,9 +268,10 @@ const ChallansRepo = {
           shipped_quantity: row.quantity,
           unit: row.unit,
           total_shipped,
-          balance: (item.order_quantity || 0) - total_shipped
+          balance: (item.order_quantity || 0) - total_shipped,
+          is_subcontract: challan.is_subcontract
         };
-      });
+      }).filter(r => matchesScope(r.is_subcontract, filters));
 
       if (filters.search) {
         const s = filters.search.toLowerCase();
@@ -468,11 +485,12 @@ const ChallansRepo = {
     return normalizeChallanTruck(challan);
   },
 
-  async create({ challanNumber, receiverName, receiverContact, receiverAddress, truckNumber, truck_number, trackNumber, track_number, notes, challanDate, createdBy, items, piId, pi_id }) {
+  async create({ challanNumber, receiverName, receiverContact, receiverAddress, truckNumber, truck_number, trackNumber, track_number, notes, challanDate, createdBy, items, piId, pi_id, isSubcontract }) {
     let linkedPiId = piId || pi_id || null;
+    const isSub = Boolean(isSubcontract || /^SC-/i.test(challanNumber || ''));
     const rawTruck = String(truckNumber ?? truck_number ?? trackNumber ?? track_number ?? '').replace(/[\[\]\r\n]/g, '').trim() || null;
-    const encodedNotes = encodeChallanNotesWithTruck(notes, rawTruck);
-    const cleanNotes = stripTruckTag(notes);
+    const encodedNotes = encodeChallanNotesWithTruck(notes, rawTruck, isSub);
+    const cleanNotes = encodeSubcontractText(stripTruckTag(notes), isSub);
     // Check for duplicate challan number
     if (isCloudEnabled()) {
       const { data: existing } = await getSupabase().from('challans').select('id').eq('challan_number', challanNumber).single();

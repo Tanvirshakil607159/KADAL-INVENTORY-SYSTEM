@@ -1,33 +1,47 @@
 import { dayStartIso, dayEndIso } from '../utils/dateRange';
 import { syncTiersToStock } from './tier-sync';
 import { getSupabase } from './supabase-client';
+import {
+  isSubcontractChallan,
+  encodeSubcontractText,
+  stripSubcontractTags,
+  matchesScope,
+} from '../../shared/subcontract-utils.mjs';
 
 function stripTruckTag(notes) {
   if (!notes) return null;
   const cleaned = String(notes).replace(/\s*\[(?:TRUCK_NO|TRACK_NO):[^\]]+\]\s*/gi, ' ').trim();
-  return cleaned || null;
+  return stripSubcontractTags(cleaned);
 }
 
-export function encodeChallanNotesWithTruck(notes, truckNumber) {
+export function encodeChallanNotesWithTruck(notes, truckNumber, isSubcontract = false) {
   const cleanNotes = stripTruckTag(notes) || '';
   const cleanTruck = String(truckNumber || '').replace(/[\[\]\r\n]/g, '').trim();
-  if (!cleanTruck) return cleanNotes || null;
-  const tag = `[TRUCK_NO:${cleanTruck}]`;
-  return cleanNotes ? `${cleanNotes} ${tag}` : tag;
+  let combined = cleanNotes;
+  if (cleanTruck) {
+    const tag = `[TRUCK_NO:${cleanTruck}]`;
+    combined = combined ? `${combined} ${tag}` : tag;
+  }
+  return encodeSubcontractText(combined, isSubcontract);
 }
 
 export function normalizeChallanTruck(record) {
   if (!record) return record;
+  const rawNotes = record._raw_notes !== undefined ? record._raw_notes : record.notes;
+  const isSub = isSubcontractChallan({ ...record, _raw_notes: rawNotes });
   let truck = record.truck_number || record.truckNumber || record.track_number || record.trackNumber || '';
-  if (!truck && record.notes) {
-    const match = String(record.notes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
+  if (!truck && rawNotes) {
+    const match = String(rawNotes).match(/\[(?:TRUCK_NO|TRACK_NO):([^\]]+)\]/i);
     if (match && match[1]) truck = match[1].trim();
   }
   const cleanTruck = String(truck || '').trim() || null;
+  record._raw_notes = rawNotes;
+  record.is_subcontract = isSub;
+  record.isSubcontract = isSub;
   record.truck_number = cleanTruck;
   record.truckNumber = cleanTruck;
   record.track_number = cleanTruck;
-  record.notes = stripTruckTag(record.notes);
+  record.notes = stripTruckTag(rawNotes);
   return record;
 }
 
@@ -67,9 +81,11 @@ export const challansApi = {
         d.purchase_nos = [...new Set(ci.map(item => item.items?.purchase_no).filter(Boolean))].join(', ');
       });
 
+      const scopedData = data.filter(d => matchesScope(d.is_subcontract, filters));
+
       if (filters.search) {
         const s = filters.search.toLowerCase();
-        return data.filter(d => 
+        return scopedData.filter(d => 
           (d.challan_number && d.challan_number.toLowerCase().includes(s)) ||
           (d.receiver_name && d.receiver_name.toLowerCase().includes(s)) ||
           (d.truck_number && d.truck_number.toLowerCase().includes(s)) ||
@@ -80,6 +96,7 @@ export const challansApi = {
           (d.purchase_nos && d.purchase_nos.toLowerCase().includes(s))
         );
       }
+      return scopedData;
     }
     return data;
   },
@@ -154,9 +171,11 @@ export const challansApi = {
   },
   create: async (rawData) => {
     const supabase = getSupabase();
-    if (!rawData?.receiverName) throw new Error('Receiver name is required');
+    if (!String(rawData?.receiverName || '').trim()) throw new Error('Receiver name is required');
+    const requiredTruck = String(rawData?.truckNumber ?? rawData?.truck_number ?? rawData?.trackNumber ?? rawData?.track_number ?? '').replace(/[\[\]\r\n]/g, '').trim();
+    if (!requiredTruck) throw new Error('Truck Number is required');
     if (!rawData.items || rawData.items.length === 0) throw new Error('At least one item is required');
-    const data = { ...rawData, items: rawData.items.map(it => ({ ...it, itemId: it.itemId || it.item_id, quantity: Number(it.quantity) })) };
+    const data = { ...rawData, truckNumber: requiredTruck, items: rawData.items.map(it => ({ ...it, itemId: it.itemId || it.item_id, quantity: Number(it.quantity) })) };
 
     // Validate stock before writing anything
     for (const item of data.items) {
@@ -210,9 +229,10 @@ export const challansApi = {
     }
 
     // 1. Create challan (number allocated here, same format as the desktop app)
-    let challanNumber = data.challanNumber || await challansApi.getNextNumber();
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-/i.test(data.challanNumber || ''));
+    let challanNumber = data.challanNumber || await challansApi.getNextNumber({ subcontract: isSub });
     const rawTruck = String(data.truckNumber ?? data.truck_number ?? data.trackNumber ?? data.track_number ?? '').replace(/[\[\]\r\n]/g, '').trim() || null;
-    const encodedNotes = encodeChallanNotesWithTruck(data.notes, rawTruck);
+    const encodedNotes = encodeChallanNotesWithTruck(data.notes, rawTruck, isSub);
     const challanInsert = {
       challan_number: challanNumber,
       challan_date: data.challanDate || new Date().toISOString(),
@@ -228,12 +248,20 @@ export const challansApi = {
     }
 
     let challan;
+    let useTruckColumn = Boolean(rawTruck);
     for (let attempt = 0; ; attempt++) {
-      const res = await supabase.from('challans').insert([{ ...challanInsert, challan_number: challanNumber }]).select().single();
+      const rowPayload = useTruckColumn
+        ? { ...challanInsert, challan_number: challanNumber, truck_number: rawTruck }
+        : { ...challanInsert, challan_number: challanNumber };
+      const res = await supabase.from('challans').insert([rowPayload]).select().single();
       if (!res.error) { challan = res.data; break; }
+      if (useTruckColumn && /truck_number/i.test(res.error.message || '')) {
+        useTruckColumn = false;
+        continue;
+      }
       const duplicate = res.error.code === '23505' || /duplicate|unique/i.test(res.error.message || '');
       if (!duplicate || attempt >= 4 || data.challanNumber) throw res.error;
-      challanNumber = await challansApi.getNextNumber();
+      challanNumber = await challansApi.getNextNumber({ subcontract: isSub });
     }
 
     // 2. Create challan items
@@ -302,10 +330,16 @@ export const challansApi = {
   },
   getNextNumber: async (prefixArg) => {
     const supabase = getSupabase();
-    let prefix = prefixArg;
+    let isSub = false;
+    let prefix = typeof prefixArg === 'string' ? prefixArg : null;
+    if (typeof prefixArg === 'object' && prefixArg !== null) {
+      isSub = Boolean(prefixArg.subcontract);
+      prefix = prefixArg.prefix || null;
+    }
     if (!prefix) {
       const { data: setting } = await supabase.from('settings').select('value').eq('key', 'challan_prefix').maybeSingle();
-      prefix = setting?.value || 'KA';
+      const basePrefix = setting?.value || 'KA';
+      prefix = isSub ? `SC-${basePrefix}` : basePrefix;
     }
     // Same format as the desktop app: <prefix>-<yyyymmdd>-<seq>, local date
     const d = new Date();

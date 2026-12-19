@@ -93,10 +93,11 @@ const InventoryService = {
 
     // Check if the code already exists (or is pending approval)
     // We automatically resolve collisions instead of throwing an error to handle multiple users working at once
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-\d+/i.test(data.itemCode || ''));
     let attempts = 0;
     while (data.itemCode && await ItemsRepo.checkCodeExists(data.itemCode) && attempts < 10) {
       const oldCode = data.itemCode;
-      data.itemCode = await ItemsRepo.getNextCode();
+      data.itemCode = await ItemsRepo.getNextCode(null, { subcontract: isSub });
       console.warn(`[InventoryService] Initial code collision: "${oldCode}" taken. Automatically using: "${data.itemCode}"`);
       attempts++;
     }
@@ -126,8 +127,9 @@ const InventoryService = {
     if (!data.name) throw new Error('Item name is required');
     await assertValidItemOrderStylePurchase(data);
     
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-\d+/i.test(data.itemCode || ''));
     if (!data.itemCode) {
-      data.itemCode = await ItemsRepo.getNextCode(options.excludeApprovalId);
+      data.itemCode = await ItemsRepo.getNextCode(options.excludeApprovalId, { subcontract: isSub });
     }
 
     // Check if the code already exists (common in approval race conditions)
@@ -135,7 +137,7 @@ const InventoryService = {
     let attempts = 0;
     while (await ItemsRepo.checkCodeExists(data.itemCode, null, { excludeApprovalId: options.excludeApprovalId, checkPending: false }) && attempts < 15) {
       const oldCode = data.itemCode;
-      data.itemCode = await ItemsRepo.getNextCode(options.excludeApprovalId);
+      data.itemCode = await ItemsRepo.getNextCode(options.excludeApprovalId, { subcontract: isSub });
       console.warn(`[InventoryService] Item code collision: "${oldCode}" already exists. Using new code: "${data.itemCode}"`);
       attempts++;
     }
@@ -144,6 +146,14 @@ const InventoryService = {
     
     // Create opening stock transaction if applicable
     if (data.openingStock && Number(data.openingStock) > 0) {
+      const scClient = data.subcontractClient || data.subcontract_client || '';
+      const scRef = data.subcontractRef || data.subcontract_ref || '';
+      const openRef = isSub
+        ? (scRef ? `Client Challan: ${scRef}` : 'Client Raw Material In')
+        : 'Opening Stock';
+      const openNotes = isSub
+        ? (scClient ? `Client-provided raw material from ${scClient}` : 'Client-provided raw material')
+        : 'Initial stock entry';
       try {
         await StockTransactionsRepo.create({
           itemId: id, 
@@ -151,8 +161,8 @@ const InventoryService = {
           quantity: Number(data.openingStock), 
           stockBefore: 0,
           stockAfter: Number(data.openingStock), 
-          reference: 'Opening Stock', 
-          notes: 'Initial stock entry',
+          reference: openRef, 
+          notes: openNotes,
           createdBy: AuthService.getCurrentUser()?.id,
         });
       } catch (err) {

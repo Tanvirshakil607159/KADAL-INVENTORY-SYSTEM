@@ -1,5 +1,6 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const { isSubcontractItem, matchesScope, normalizeItemSubcontract } = require('../../../shared/subcontract-utils');
 
 const StockTransactionsRepo = {
   async create(data) {
@@ -71,7 +72,7 @@ const StockTransactionsRepo = {
         .select(`
           *,
           items (
-            name, item_code, unit, unit_price, currency, 
+            name, item_code, unit, unit_price, currency, notes,
             style_name, purchase_no, order_number, order_quantity, size, color, buyer_name
           ),
           users (full_name),
@@ -86,7 +87,7 @@ const StockTransactionsRepo = {
       const { data, error } = await query.order('created_at', { ascending: false }).limit(1000);
       if (error) throw error;
 
-      return data.map(st => ({
+      const mapped = data.map(st => ({
         ...st,
         item_name: st.items?.name,
         item_code: st.items?.item_code,
@@ -101,8 +102,11 @@ const StockTransactionsRepo = {
         color: st.items?.color,
         buyer_name: st.items?.buyer_name,
         created_by_name: st.users?.full_name,
-        challan_number: st.challans?.challan_number
+        challan_number: st.challans?.challan_number,
+        _item_is_subcontract: isSubcontractItem(st.items),
       }));
+      if (filters.itemId) return mapped;
+      return mapped.filter(st => matchesScope(st._item_is_subcontract, filters));
     }
 
     let where = []; let params = [];
@@ -111,7 +115,9 @@ const StockTransactionsRepo = {
     if (filters.dateFrom) { where.push('datetime(st.created_at) >= ?'); params.push(dayStartSql(filters.dateFrom)); }
     if (filters.dateTo) { where.push("datetime(st.created_at) <= ?"); params.push(dayEndSql(filters.dateTo)); }
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-    return dbPrepare(`SELECT st.*, i.name as item_name, i.item_code, i.unit as item_unit, COALESCE(st.unit_price, i.unit_price) as unit_price, COALESCE(st.currency, i.currency) as currency, COALESCE(st.conversion_rate, i.conversion_rate) as conversion_rate, i.style_name, i.purchase_no, i.order_number, i.size, i.color, i.buyer_name, u.full_name as created_by_name, ch.challan_number FROM stock_transactions st JOIN items i ON st.item_id = i.id LEFT JOIN users u ON st.created_by = u.id LEFT JOIN challans ch ON st.challan_id = ch.id ${w} ORDER BY st.created_at DESC LIMIT 1000`).all(...params);
+    const rows = dbPrepare(`SELECT st.*, i.name as item_name, i.item_code, i.notes as item_notes, i.unit as item_unit, COALESCE(st.unit_price, i.unit_price) as unit_price, COALESCE(st.currency, i.currency) as currency, COALESCE(st.conversion_rate, i.conversion_rate) as conversion_rate, i.style_name, i.purchase_no, i.order_number, i.size, i.color, i.buyer_name, u.full_name as created_by_name, ch.challan_number FROM stock_transactions st JOIN items i ON st.item_id = i.id LEFT JOIN users u ON st.created_by = u.id LEFT JOIN challans ch ON st.challan_id = ch.id ${w} ORDER BY st.created_at DESC LIMIT 1000`).all(...params);
+    if (filters.itemId) return rows;
+    return rows.filter(r => matchesScope(isSubcontractItem({ item_code: r.item_code, notes: r.item_notes }), filters));
   },
 
   async getMovementSummary(filters = {}) {
@@ -146,7 +152,9 @@ const StockTransactionsRepo = {
       if (filters.buyerName) itemsQuery = itemsQuery.eq('buyer_name', filters.buyerName);
       if (filters.categoryId) itemsQuery = itemsQuery.eq('category_id', filters.categoryId);
 
-      const items = await fetchAll(itemsQuery);
+      const items = (await fetchAll(itemsQuery))
+        .map(i => normalizeItemSubcontract(i))
+        .filter(i => matchesScope(i.is_subcontract, filters));
 
       // Fetch transactions for these items within date range
       let txQuery = supabase.from('stock_transactions').select('item_id, type, quantity');
@@ -191,7 +199,8 @@ const StockTransactionsRepo = {
     if (filters.categoryId) { whereConditions += ' AND i.category_id = ?'; whereParams.push(filters.categoryId); }
 
     const params = [...joinParams, ...whereParams];
-    return dbPrepare(`SELECT i.id, i.item_code, i.name as item_name, i.unit, i.unit_price, i.currency, i.style_name, i.purchase_no, i.order_number, i.order_quantity, i.size, i.color, i.buyer_name, COALESCE(SUM(CASE WHEN st.type = 'IN' THEN st.quantity ELSE 0 END), 0) as total_in, COALESCE(SUM(CASE WHEN st.type = 'OUT' THEN st.quantity ELSE 0 END), 0) as total_out, i.current_stock FROM items i LEFT JOIN stock_transactions st ON ${joinConditions} WHERE ${whereConditions} GROUP BY i.id ORDER BY i.name`).all(...params);
+    const rows = dbPrepare(`SELECT i.id, i.item_code, i.notes, i.name as item_name, i.unit, i.unit_price, i.currency, i.style_name, i.purchase_no, i.order_number, i.order_quantity, i.size, i.color, i.buyer_name, COALESCE(SUM(CASE WHEN st.type = 'IN' THEN st.quantity ELSE 0 END), 0) as total_in, COALESCE(SUM(CASE WHEN st.type = 'OUT' THEN st.quantity ELSE 0 END), 0) as total_out, i.current_stock FROM items i LEFT JOIN stock_transactions st ON ${joinConditions} WHERE ${whereConditions} GROUP BY i.id ORDER BY i.name`).all(...params);
+    return rows.filter(r => matchesScope(isSubcontractItem(r), filters));
   },
 
   async getDailySummary(date) {

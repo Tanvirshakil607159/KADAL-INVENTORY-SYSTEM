@@ -37,6 +37,7 @@ export default function ChallanPage() {
   const [truckSuggestions, setTruckSuggestions] = useState([]);
   const [availablePis, setAvailablePis] = useState([]);
   const [selectedPiId, setSelectedPiId] = useState(challanForm?.piId || '');
+  const [truckError, setTruckError] = useState('');
 
   // Preview Column & Row Resizing State
   const [challanColWidths, setChallanColWidths] = useState({ ...DEFAULT_CHALLAN_COL_WIDTHS });
@@ -300,8 +301,31 @@ export default function ChallanPage() {
     }
   };
 
+  const validateRequiredHeaderFields = () => {
+    if (!challanForm?.receiverName?.trim()) {
+      addToast('error', 'Receiver name is required');
+      return false;
+    }
+    if (!challanForm?.truckNumber?.trim()) {
+      setTruckError('Truck Number is required');
+      addToast('error', 'Truck Number is required');
+      return false;
+    }
+    setTruckError('');
+    return true;
+  };
+
+  const handlePreview = () => {
+    if (!validateRequiredHeaderFields()) return;
+    if (!challanItems || challanItems.length === 0) {
+      addToast('error', 'Add at least one item');
+      return;
+    }
+    setPreview(true);
+  };
+
   const handleSave = async () => {
-    if (!challanForm?.receiverName?.trim()) { addToast('error', 'Receiver name is required'); return; }
+    if (!validateRequiredHeaderFields()) return;
     if (!challanItems || challanItems.length === 0) { addToast('error', 'Add at least one item'); return; }
     for (const item of challanItems) {
       if (item.quantity <= 0) { addToast('error', `Invalid quantity for ${item.itemName}`); return; }
@@ -340,6 +364,7 @@ export default function ChallanPage() {
     try {
       const res = await window.kadal.challans.create({
         ...challanForm,
+        truckNumber: challanForm.truckNumber.trim(),
         piId: selectedPiId || challanForm?.piId || null,
         items: challanItems.map(i => ({ 
           itemId: i.itemId, 
@@ -385,7 +410,12 @@ export default function ChallanPage() {
     }
   };
 
-  const set = (key, val) => setChallanForm({ ...challanForm, [key]: val });
+  const set = (key, val) => {
+    if (key === 'truckNumber' && String(val || '').trim()) {
+      setTruckError('');
+    }
+    setChallanForm({ ...challanForm, [key]: val });
+  };
 
   if (loading) return <div className="loading"><div className="spinner"></div></div>;
 
@@ -738,6 +768,8 @@ export default function ChallanPage() {
           </div>
           <SuggestionInput
             label="Truck Number"
+            required
+            error={truckError}
             value={challanForm?.truckNumber}
             onChange={v => set('truckNumber', v)}
             suggestions={truckSuggestions}
@@ -802,9 +834,9 @@ export default function ChallanPage() {
         </div>
 
         <div className="modal-footer" style={{ padding: '16px 0 0 0', borderTop: '1px solid var(--border)' }}>
-          <button className="btn btn-outline" onClick={() => clearChallan()}>Clear Form</button>
+          <button className="btn btn-outline" onClick={() => { setTruckError(''); clearChallan(); }}>Clear Form</button>
           <div style={{ flex: 1 }}></div>
-          <button className="btn btn-outline" onClick={() => setPreview(true)} disabled={!challanItems || challanItems.length === 0}>Preview Challan</button>
+          <button className="btn btn-outline" onClick={handlePreview} disabled={!challanItems || challanItems.length === 0}>Preview Challan</button>
           <button className="btn btn-primary" onClick={handleSave} disabled={saving || !challanItems || challanItems.length === 0}>
             {saving ? 'Saving...' : 'Create Challan'}
           </button>
@@ -814,7 +846,7 @@ export default function ChallanPage() {
   );
 }
 
-const SuggestionInput = ({ label, value, onChange, suggestions, field, placeholder, disabled, onDelete }) => {
+const SuggestionInput = ({ label, value, onChange, suggestions, field, placeholder, disabled, onDelete, required, error }) => {
   const [show, setShow] = useState(false);
   const [filtered, setFiltered] = useState([]);
   const [isFocused, setIsFocused] = useState(false);
@@ -836,10 +868,10 @@ const SuggestionInput = ({ label, value, onChange, suggestions, field, placehold
 
   return (
     <div className="form-group" style={{ position: 'relative', flex: 1 }}>
-      <label className="form-label">{label}</label>
+      <label className="form-label">{label}{required ? ' *' : ''}</label>
       <div style={{ position: 'relative' }}>
         <input 
-          className={`form-input ${isFilled(value) ? 'filled' : ''}`} 
+          className={`form-input ${error ? 'error' : (isFilled(value) ? 'filled' : '')}`} 
           value={value || ''} 
           onChange={e => {
             onChange(e.target.value);
@@ -888,6 +920,7 @@ const SuggestionInput = ({ label, value, onChange, suggestions, field, placehold
           </div>
         )}
       </div>
+      {error && <div className="form-error">{error}</div>}
     </div>
   );
 };

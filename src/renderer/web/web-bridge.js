@@ -3,6 +3,15 @@ import { getSupabase, isCloudEnabled } from './supabase-client';
 import { fetchMonthlyStockMovementSupabase } from '../../shared/monthly-stock-movement.mjs';
 import { stripColorFromDescription } from '../../shared/pi-item-sync.mjs';
 import { assertNoLeadingOrTrailingSpaces } from '../../shared/order-style-purchase-validation.mjs';
+import {
+  isSubcontractItem,
+  isSubcontractPi,
+  isSubcontractIssue,
+  isSubcontractGatePass,
+  encodeSubcontractText,
+  stripSubcontractTags,
+  matchesScope,
+} from '../../shared/subcontract-utils.mjs';
 import bcrypt from 'bcryptjs';
 import { inventoryApi, fetchAll } from './inventory-api';
 import { challansApi } from './challans-api';
@@ -127,23 +136,28 @@ async function nextRequisitionNo(supabase, prefix) {
 }
 
 async function createChallanWithPolicy(data, { skipApproval = false } = {}) {
+  if (!String(data?.receiverName || '').trim()) throw new Error('Receiver name is required');
+  const truckNumber = String(data?.truckNumber ?? data?.truck_number ?? data?.trackNumber ?? data?.track_number ?? '').trim();
+  if (!truckNumber) throw new Error('Truck Number is required');
+  const normalizedData = { ...data, truckNumber };
+
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase not configured');
   const user = getWebUser();
   if (!skipApproval && !isAdminUser(user)) {
     if (await getSettingValue(supabase, 'require_challan_approval') === 'true') {
-      return await queueApproval(supabase, 'CREATE_CHALLAN', data, user);
+      return await queueApproval(supabase, 'CREATE_CHALLAN', normalizedData, user);
     }
-    for (const item of (data.items || [])) {
+    for (const item of (normalizedData.items || [])) {
       const itemId = item.itemId || item.item_id;
       const { data: dbItem } = await supabase.from('items').select('order_quantity').eq('id', itemId).maybeSingle();
       const orderQty = Number(dbItem?.order_quantity) || 0;
       if (orderQty > 0 && (await getTotalDelivered(supabase, itemId)) + Number(item.quantity) > orderQty) {
-        return await queueApproval(supabase, 'CREATE_CHALLAN', data, user);
+        return await queueApproval(supabase, 'CREATE_CHALLAN', normalizedData, user);
       }
     }
   }
-  return await challansApi.create(data);
+  return await challansApi.create(normalizedData);
 }
 
 async function stockMovementNeedsApproval(supabase, data) {
@@ -188,7 +202,8 @@ async function createItemWithPolicy(data, { skipApproval = false } = {}) {
     return await queueApproval(supabase, 'CREATE_ITEM', data, user);
   }
   const payload = { ...data };
-  if (!payload.itemCode) payload.itemCode = await inventoryApi.items.getNextCode();
+  const isSub = Boolean(payload.isSubcontract || payload.is_subcontract || /^SC-\d+/i.test(payload.itemCode || ''));
+  if (!payload.itemCode) payload.itemCode = await inventoryApi.items.getNextCode({ subcontract: isSub });
   return await inventoryApi.items.create(payload);
 }
 
@@ -465,7 +480,7 @@ export const webBridge = {
     create: (data) => wrap(() => createItemWithPolicy(data)),
     update: (id, data) => wrap(() => updateItemWithPolicy(id, data)),
     delete: (id) => wrap(() => inventoryApi.items.delete(id)),
-    getNextCode: () => wrap(inventoryApi.items.getNextCode),
+    getNextCode: (options) => wrap(() => inventoryApi.items.getNextCode(options)),
     updateTier: (tierId, data) => wrap(async () => {
       if (!isAdminUser(getWebUser())) {
         throw new Error('Only Admin or Super Admin can directly edit stock-in price tiers.');
@@ -487,7 +502,7 @@ export const webBridge = {
       }
       return { success: true, reconciled: false, currentStock: item.current_stock };
     }),
-    getDistinctValues: () => wrap(inventoryApi.items.getDistinctValues),
+    getDistinctValues: (filters) => wrap(() => inventoryApi.items.getDistinctValues(filters)),
   },
 
   // Stock
@@ -634,7 +649,7 @@ export const webBridge = {
         .select(`
           *,
           items (
-            name, item_code, unit, unit_price, currency, 
+            name, item_code, unit, unit_price, currency, notes,
             style_name, purchase_no, order_number, order_quantity, size, color, buyer_name
           ),
           users (full_name),
@@ -649,7 +664,7 @@ export const webBridge = {
       const { data, error } = await query.order('created_at', { ascending: false }).limit(1000);
       if (error) throw error;
 
-      return data.map(st => ({
+      const mapped = data.map(st => ({
         ...st,
         item_name: st.items?.name,
         item_code: st.items?.item_code,
@@ -663,8 +678,11 @@ export const webBridge = {
         color: st.items?.color,
         buyer_name: st.items?.buyer_name,
         created_by_name: st.users?.full_name,
-        challan_number: st.challans?.challan_number
+        challan_number: st.challans?.challan_number,
+        _item_is_subcontract: isSubcontractItem(st.items),
       }));
+      if (filters.itemId) return mapped;
+      return mapped.filter(st => matchesScope(st._item_is_subcontract, filters));
     }),
   },
 
@@ -674,7 +692,7 @@ export const webBridge = {
     getById: (id) => wrap(() => challansApi.getById(id)),
     getByNumber: (number) => wrap(() => challansApi.getByNumber(number)),
     create: (data) => wrap(() => createChallanWithPolicy(data)),
-    getNextNumber: () => wrap(challansApi.getNextNumber),
+    getNextNumber: (options) => wrap(() => challansApi.getNextNumber(options)),
     getFieldSuggestions: (field, query = '') => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return [];
@@ -1757,11 +1775,447 @@ export const webBridge = {
     exportExcel: (id) => wrap(async () => { throw new Error('Excel export not available in web version'); }),
   },
 
-  // System
-  // Not available in the browser build yet: answer with a clear message instead of crashing
-  issues: desktopOnly('Issue'),
+  // Issues, Production, Returns, Gate Pass (Supabase Cloud support for Web & Subcontract)
+  issues: {
+    getAll: (filters = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return [];
+      let query = supabase.from('issues').select(`
+        *,
+        recipients (name, type),
+        users!issues_created_by_fkey (full_name),
+        issue_items (id, quantity)
+      `).order('created_at', { ascending: false });
+      if (filters.issueType) query = query.eq('issue_type', filters.issueType);
+      if (filters.recipientId) query = query.eq('recipient_id', filters.recipientId);
+      if (filters.status) query = query.eq('status', filters.status);
+      const data = await fetchAll(query);
+      return (data || []).map(r => {
+        const rawRemarks = r.remarks;
+        const isSub = isSubcontractIssue({ ...r, _raw_remarks: rawRemarks });
+        const idSet = new Set();
+        if (r.produced_item_ids) {
+          try {
+            const parsed = typeof r.produced_item_ids === 'string' ? JSON.parse(r.produced_item_ids) : r.produced_item_ids;
+            if (Array.isArray(parsed)) parsed.map(Number).filter(Boolean).forEach(id => idSet.add(id));
+          } catch (e) {}
+        }
+        if (rawRemarks) {
+          const m = String(rawRemarks).match(/\[PRODUCED_ITEM_IDS:([0-9,\s]+)\]/);
+          if (m && m[1]) m[1].split(',').map(s => Number(s.trim())).filter(Boolean).forEach(id => idSet.add(id));
+        }
+        if (r.produced_item_id) idSet.add(Number(r.produced_item_id));
+        const cleanedRem = stripSubcontractTags(String(rawRemarks || '').replace(/\[PRODUCED_ITEM_IDS:[^\]]+\]/g, '').trim());
+        return {
+          ...r,
+          _raw_remarks: rawRemarks,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
+          target_item_ids: [...idSet],
+          remarks: cleanedRem,
+          created_by_name: r.users?.full_name,
+          item_count: (r.issue_items || []).length,
+          total_quantity: (r.issue_items || []).reduce((s, i) => s + Number(i.quantity || 0), 0),
+        };
+      }).filter(r => matchesScope(r.is_subcontract, filters));
+    }),
+    getById: (id) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return null;
+      const { data: iss, error } = await supabase.from('issues').select('*, users!issues_created_by_fkey (full_name)').eq('id', id).single();
+      if (error) throw error;
+      const { data: items, error: iErr } = await supabase.from('issue_items').select(`
+        *, items (name, item_code, unit, current_stock, buyer_name, size, color, style_name, purchase_no, order_number, order_quantity)
+      `).eq('issue_id', id);
+      if (iErr) throw iErr;
+      iss.items = (items || []).map(i => ({
+        ...i,
+        item_name: i.items?.name,
+        item_code: i.items?.item_code,
+        item_unit: i.items?.unit,
+        current_stock: i.items?.current_stock,
+        buyer_name: i.items?.buyer_name || '-',
+        size: i.items?.size || '-',
+        color: i.items?.color || '-',
+        style_no: i.style_no || i.items?.style_name || '-',
+        purchase_no: i.purchase_no || i.items?.purchase_no || '-',
+        order_number: i.order_number || i.items?.order_number || '-',
+        order_quantity: i.items?.order_quantity,
+      }));
+      iss.created_by_name = iss.users?.full_name;
+      const rawRemarks = iss.remarks;
+      const idSet = new Set();
+      if (iss.produced_item_ids) {
+        try {
+          const parsed = typeof iss.produced_item_ids === 'string' ? JSON.parse(iss.produced_item_ids) : iss.produced_item_ids;
+          if (Array.isArray(parsed)) parsed.map(Number).filter(Boolean).forEach(pid => idSet.add(pid));
+        } catch (e) {}
+      }
+      if (rawRemarks) {
+        const m = String(rawRemarks).match(/\[PRODUCED_ITEM_IDS:([0-9,\s]+)\]/);
+        if (m && m[1]) m[1].split(',').map(s => Number(s.trim())).filter(Boolean).forEach(pid => idSet.add(pid));
+      }
+      if (iss.produced_item_id) idSet.add(Number(iss.produced_item_id));
+      const prodIds = [...idSet];
+      iss.produced_items = [];
+      if (prodIds.length > 0) {
+        const { data: prodItems } = await supabase.from('items')
+          .select('id, name, item_code, style_name, purchase_no, order_number, order_quantity, unit, color, size, buyer_name, current_stock')
+          .in('id', prodIds);
+        if (prodItems && prodItems.length > 0) {
+          iss.produced_items = prodItems;
+          iss.produced_item = prodItems[0];
+        }
+      }
+      iss._raw_remarks = rawRemarks;
+      iss.is_subcontract = isSubcontractIssue({ ...iss, _raw_remarks: rawRemarks });
+      iss.isSubcontract = iss.is_subcontract;
+      iss.remarks = stripSubcontractTags(String(rawRemarks || '').replace(/\[PRODUCED_ITEM_IDS:[^\]]+\]/g, '').trim());
+      return iss;
+    }),
+    getNextId: (options = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return options?.subcontract ? 'SC-ISS-0001' : 'ISS-0001';
+      const basePrefix = (await getSettingValue(supabase, 'issue_prefix')) || 'ISS';
+      const prefix = options?.subcontract ? `SC-${basePrefix}` : basePrefix;
+      const { data } = await supabase.from('issues').select('issue_id').like('issue_id', `${prefix}-%`);
+      let max = 0;
+      (data || []).forEach(r => {
+        const parts = (r.issue_id || '').split('-');
+        const num = parseInt(parts[parts.length - 1], 10);
+        if (!isNaN(num) && num > max) max = num;
+      });
+      return `${prefix}-${String(max + 1).padStart(4, '0')}`;
+    }),
+    create: (data) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) throw new Error('Supabase not configured');
+      if (!data?.recipientId) throw new Error('Recipient is required');
+      if (!data?.items || data.items.length === 0) throw new Error('At least one item is required');
+      const user = getWebUser();
+      const isSub = Boolean(data.isSubcontract || data.is_subcontract);
+      const nextIdRes = await webBridge.issues.getNextId({ subcontract: isSub });
+      const issueId = nextIdRes?.data || nextIdRes;
+
+      const prodIdsArray = Array.isArray(data.producedItemIds) && data.producedItemIds.length > 0
+        ? data.producedItemIds.map(Number).filter(Boolean)
+        : (data.producedItemId ? [Number(data.producedItemId)] : []);
+
+      // Enforce single production issue per Target Item
+      if (prodIdsArray.length > 0) {
+        const allIss = await fetchAll(supabase.from('issues').select('issue_id, recipient_name, produced_item_id, produced_item_ids, remarks'));
+        for (const r of (allIss || [])) {
+          const existingSet = new Set();
+          if (r.produced_item_id) existingSet.add(Number(r.produced_item_id));
+          if (r.remarks) {
+            const m = String(r.remarks).match(/\[PRODUCED_ITEM_IDS:([0-9,\s]+)\]/);
+            if (m && m[1]) m[1].split(',').map(s => Number(s.trim())).filter(Boolean).forEach(pid => existingSet.add(pid));
+          }
+          const clash = prodIdsArray.find(pid => existingSet.has(pid));
+          if (clash) {
+            throw new Error(`Target item #${clash} has already been issued for production in Issue ${r.issue_id}. Please use Reissue Items on Issue ${r.issue_id}.`);
+          }
+        }
+      }
+
+      // Validate and deduct stock
+      for (const item of data.items) {
+        const { data: dbItem } = await supabase.from('items').select('id, name, current_stock').eq('id', item.itemId).single();
+        if (!dbItem) throw new Error(`Item not found: ${item.itemId}`);
+        if (Number(dbItem.current_stock) < Number(item.quantity)) {
+          throw new Error(`Insufficient stock for "${dbItem.name}". Available: ${dbItem.current_stock}`);
+        }
+      }
+
+      let formattedRemarks = stripSubcontractTags(data.remarks) || '';
+      if (prodIdsArray.length > 0) {
+        const tag = `[PRODUCED_ITEM_IDS:${prodIdsArray.join(',')}]`;
+        formattedRemarks = formattedRemarks ? `${formattedRemarks} ${tag}` : tag;
+      }
+      if (isSub) formattedRemarks = encodeSubcontractText(formattedRemarks, true) || '';
+
+      const insertObj = {
+        issue_id: issueId,
+        issue_type: data.issueType || 'FACTORY',
+        recipient_id: data.recipientId,
+        recipient_name: data.recipientName,
+        issue_date: data.issueDate || new Date().toISOString(),
+        expected_return_date: data.expectedReturnDate || null,
+        remarks: formattedRemarks || null,
+        is_returnable: data.isReturnable !== false,
+        status: data.isReturnable === false ? 'RETURNED' : 'PENDING',
+        created_by: user?.id || null,
+        produced_item_id: prodIdsArray[0] || null,
+      };
+      const { data: iss, error: issErr } = await supabase.from('issues').insert([insertObj]).select().single();
+      if (issErr) throw issErr;
+
+      const issueItems = data.items.map(item => ({
+        issue_id: iss.id,
+        item_id: item.itemId,
+        quantity: Number(item.quantity),
+        unit: item.unit || 'pcs',
+        style_no: item.styleNo || null,
+        order_number: item.orderNumber || null,
+        purchase_no: item.purchaseNo || null,
+        notes: item.notes || null,
+      }));
+      const { error: iiErr } = await supabase.from('issue_items').insert(issueItems);
+      if (iiErr) throw iiErr;
+
+      for (const item of data.items) {
+        const { data: fresh } = await supabase.from('items').select('current_stock').eq('id', item.itemId).single();
+        const before = Number(fresh?.current_stock) || 0;
+        const after = before - Number(item.quantity);
+        await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', item.itemId);
+        try { await syncTiersToStock(supabase, item.itemId); } catch (e) {}
+        await supabase.from('stock_transactions').insert([{
+          item_id: item.itemId,
+          type: 'OUT',
+          quantity: Number(item.quantity),
+          stock_before: before,
+          stock_after: after,
+          reference: `Issue: ${issueId}`,
+          notes: `Issued to ${data.recipientName}`,
+          created_by: user?.id || null,
+        }]);
+      }
+      return { success: true, id: iss.id, issueId };
+    }),
+    addItems: (data) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) throw new Error('Supabase not configured');
+      const user = getWebUser();
+      const { data: iss } = await supabase.from('issues').select('*').eq('id', data.issueId).single();
+      if (!iss) throw new Error('Issue not found');
+      for (const item of (data.items || [])) {
+        const { data: fresh } = await supabase.from('items').select('name, current_stock').eq('id', item.itemId).single();
+        if (!fresh || Number(fresh.current_stock) < Number(item.quantity)) {
+          throw new Error(`Insufficient stock for "${fresh?.name || item.itemId}"`);
+        }
+      }
+      const rows = data.items.map(item => ({
+        issue_id: iss.id,
+        item_id: item.itemId,
+        quantity: Number(item.quantity),
+        unit: item.unit || 'pcs',
+        style_no: item.styleNo || null,
+        order_number: item.orderNumber || null,
+        purchase_no: item.purchaseNo || null,
+        notes: item.notes || '[REISSUE]',
+      }));
+      const { error } = await supabase.from('issue_items').insert(rows);
+      if (error) throw error;
+      for (const item of data.items) {
+        const { data: fresh } = await supabase.from('items').select('current_stock').eq('id', item.itemId).single();
+        const before = Number(fresh?.current_stock) || 0;
+        const after = before - Number(item.quantity);
+        await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', item.itemId);
+        try { await syncTiersToStock(supabase, item.itemId); } catch (e) {}
+        await supabase.from('stock_transactions').insert([{
+          item_id: item.itemId,
+          type: 'OUT',
+          quantity: Number(item.quantity),
+          stock_before: before,
+          stock_after: after,
+          reference: `Reissue: ${iss.issue_id}`,
+          notes: `Reissued to ${iss.recipient_name}`,
+          created_by: user?.id || null,
+        }]);
+      }
+      return { success: true };
+    }),
+    delete: (id) => wrap(async () => {
+      const supabase = getSupabase();
+      await supabase.from('issue_items').delete().eq('issue_id', id);
+      const { error } = await supabase.from('issues').delete().eq('id', id);
+      if (error) throw error;
+      return { success: true };
+    }),
+    exportPdf: () => wrap(async () => { throw new Error('Use Print in web version or Desktop app for PDF export'); }),
+    exportExcel: () => wrap(async () => { throw new Error('Excel export is available in the Desktop app'); }),
+  },
+
+  production: {
+    getAll: (filters = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return [];
+      const { data, error } = await supabase.from('factory_production').select(`
+        *,
+        issues (issue_id, recipient_name, issue_date, remarks)
+      `).order('created_at', { ascending: false });
+      if (error) throw error;
+      const pids = [...new Set((data || []).map(r => r.product_item_id).filter(Boolean))];
+      const itemsMap = {};
+      if (pids.length > 0) {
+        const { data: pItems } = await supabase.from('items').select('id, item_code, name, style_name, purchase_no, order_number, size, color, buyer_name, unit').in('id', pids);
+        (pItems || []).forEach(it => { itemsMap[it.id] = it; });
+      }
+      return (data || []).map(r => {
+        const prodItem = itemsMap[r.product_item_id];
+        const isSub = isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks });
+        return {
+          ...r,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
+          issue_id: r.issues?.issue_id,
+          recipient_name: r.issues?.recipient_name,
+          issue_date: r.issues?.issue_date,
+          product_code: prodItem?.item_code || '',
+          product_name: r.product_name || prodItem?.name || '',
+          style_name: prodItem?.style_name || '',
+          purchase_no: prodItem?.purchase_no || '',
+          order_number: prodItem?.order_number || '',
+          size: prodItem?.size || '',
+          color: prodItem?.color || '',
+          buyer_name: prodItem?.buyer_name || '',
+          unit: prodItem?.unit || 'pcs',
+        };
+      }).filter(r => matchesScope(r.is_subcontract, filters));
+    }),
+    createBatch: (payload) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) throw new Error('Supabase not configured');
+      const user = getWebUser();
+      const { issueId, producedProducts = [], items = [], remarks } = payload;
+      const consumedStr = JSON.stringify(items);
+      let firstId = null;
+      for (let i = 0; i < producedProducts.length; i++) {
+        const p = producedProducts[i];
+        const { data: prod, error: pErr } = await supabase.from('factory_production').insert([{
+          issue_id: issueId,
+          product_item_id: p.productItemId,
+          product_name: p.productName,
+          production_quantity: Number(p.productionQuantity || 0),
+          wastage_quantity: Number(p.wastageQuantity || 0),
+          balance_quantity: Number(p.productionQuantity || 0),
+          consumed_items: i === 0 ? consumedStr : '[]',
+        }]).select().single();
+        if (pErr) throw pErr;
+        if (i === 0) firstId = prod.id;
+        if (Number(p.productionQuantity) > 0) {
+          const { data: itRow } = await supabase.from('items').select('current_stock').eq('id', p.productItemId).single();
+          const before = Number(itRow?.current_stock) || 0;
+          const after = before + Number(p.productionQuantity);
+          await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', p.productItemId);
+          await supabase.from('stock_transactions').insert([{
+            item_id: p.productItemId,
+            type: 'IN',
+            quantity: Number(p.productionQuantity),
+            stock_before: before,
+            stock_after: after,
+            reference: `Production: PRD-${prod.id}`,
+            notes: remarks || `Produced from Issue #${issueId}`,
+            created_by: user?.id || null,
+          }]);
+        }
+      }
+      for (const item of items) {
+        const { data: ii } = await supabase.from('issue_items').select('item_id, consumed_quantity, returned_quantity, damage_quantity').eq('id', item.issueItemId).single();
+        if (!ii) continue;
+        await supabase.from('issue_items').update({
+          consumed_quantity: Number(ii.consumed_quantity || 0) + Number(item.consumedQty || 0),
+          damage_quantity: Number(ii.damage_quantity || 0) + Number(item.wastageQty || 0),
+          returned_quantity: Number(ii.returned_quantity || 0) + Number(item.returnQty || 0),
+        }).eq('id', item.issueItemId);
+        const retQty = Number(item.returnQty || 0);
+        if (retQty > 0) {
+          const { data: rawIt } = await supabase.from('items').select('current_stock').eq('id', ii.item_id).single();
+          const before = Number(rawIt?.current_stock) || 0;
+          const after = before + retQty;
+          await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', ii.item_id);
+          await supabase.from('stock_transactions').insert([{
+            item_id: ii.item_id,
+            type: 'IN',
+            quantity: retQty,
+            stock_before: before,
+            stock_after: after,
+            reference: `Production Return: PRD-${firstId}`,
+            notes: 'Returned raw material from Factory Production',
+            created_by: user?.id || null,
+          }]);
+        }
+      }
+      return firstId;
+    }),
+    delete: (id) => wrap(async () => {
+      const { error } = await getSupabase().from('factory_production').delete().eq('id', id);
+      if (error) throw error;
+      return true;
+    }),
+  },
+
   returns: desktopOnly('Returns'),
-  gatePass: desktopOnly('Gate Pass'),
+
+  gatePass: {
+    getAll: (filters = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return [];
+      const { data, error } = await supabase.from('gate_passes').select('*, users!gate_passes_created_by_fkey(full_name)').order('created_at', { ascending: false }).limit(500);
+      if (error) throw error;
+      return (data || []).map(gp => ({
+        ...gp,
+        is_subcontract: isSubcontractGatePass(gp),
+        isSubcontract: isSubcontractGatePass(gp),
+        created_by_name: gp.users?.full_name,
+      })).filter(gp => matchesScope(gp.is_subcontract, filters));
+    }),
+    getUsedChallanIds: () => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return [];
+      const { data } = await supabase.from('gate_passes').select('gate_pass_number, challan_ids');
+      const used = new Set();
+      (data || []).forEach(row => {
+        if (row.gate_pass_number && !row.gate_pass_number.endsWith('-REJ')) {
+          try {
+            const ids = typeof row.challan_ids === 'string' ? JSON.parse(row.challan_ids) : row.challan_ids;
+            if (Array.isArray(ids)) ids.forEach(id => used.add(Number(id)));
+          } catch (e) {}
+        }
+      });
+      return [...used];
+    }),
+    getNextNumber: (options = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      const prefix = options?.subcontract ? 'SC-GP' : 'GP';
+      const d = new Date();
+      const dateStr = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      const head = `${prefix}-${dateStr}-`;
+      if (!supabase) return `${head}0001`;
+      const { data } = await supabase.from('gate_passes').select('gate_pass_number').ilike('gate_pass_number', `${head}%`);
+      let maxSeq = 0;
+      (data || []).forEach(r => {
+        const seq = parseInt((r.gate_pass_number || '').slice(head.length), 10);
+        if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
+      });
+      return `${head}${String(maxSeq + 1).padStart(4, '0')}`;
+    }),
+    create: (data) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) throw new Error('Supabase not configured');
+      const user = getWebUser();
+      const isSub = Boolean(data?.isSubcontract || data?.is_subcontract);
+      const nextRes = await webBridge.gatePass.getNextNumber({ subcontract: isSub });
+      const gatePassNumber = nextRes?.data || nextRes;
+      const { data: gp, error } = await supabase.from('gate_passes').insert([{
+        gate_pass_number: gatePassNumber,
+        challan_ids: JSON.stringify(data.challanIds || []),
+        poly_bags: Number(data.polyBags) || 0,
+        cartons: Number(data.cartons) || 0,
+        plastic_bags: Number(data.plasticBags) || 0,
+        created_by: user?.id || null,
+      }]).select().single();
+      if (error) throw error;
+      return { success: true, id: gp.id, gatePassNumber };
+    }),
+    delete: (id) => wrap(async () => {
+      const { error } = await getSupabase().from('gate_passes').delete().eq('id', id);
+      if (error) throw error;
+      return true;
+    }),
+    exportPdf: () => wrap(async () => { throw new Error('Gate Pass PDF export is available in the Desktop app'); }),
+  },
+
   import: desktopOnly('Excel import'),
   backup: desktopOnly('Backup & Restore'),
   audit: desktopOnly('Audit log'),
@@ -2158,10 +2612,13 @@ export const webBridge = {
       };
 
       let result = (data || []).map(pi => {
+        const rawNotes = pi.notes;
+        const isSub = isSubcontractPi({ ...pi, _raw_notes: rawNotes });
+        const cleanNotes = stripSubcontractTags(rawNotes);
         const items = (pi.proforma_invoice_items || []).map((it, idx) => normalizePiItem(it, idx));
         let piPurchase = pi.purchase_no || pi.purchaseNo || '';
-        if (!piPurchase && pi.notes) {
-          const match = pi.notes.match(/Purchase(?:\s*No)?\s*[:=]\s*([^\n;]+)/i);
+        if (!piPurchase && cleanNotes) {
+          const match = cleanNotes.match(/Purchase(?:\s*No)?\s*[:=]\s*([^\n;|]+)/i);
           if (match) piPurchase = match[1].trim();
         }
         if (!piPurchase && items.length > 0) {
@@ -2171,6 +2628,10 @@ export const webBridge = {
         const totalOrdered = Number(pi.total_quantity) || items.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
         return {
           ...pi,
+          _raw_notes: rawNotes,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
+          notes: cleanNotes,
           created_by_name: pi.users?.full_name,
           purchaseNo: piPurchase,
           purchase_no: piPurchase,
@@ -2181,7 +2642,11 @@ export const webBridge = {
           is_100_percent_received: pi.bill_number ? true : (pi.is_100_percent_received || false),
           can_transfer_to_bill: pi.status !== 'BILLED' && (pi.is_100_percent_received || false)
         };
-      });
+      }).filter(pi => matchesScope(pi.is_subcontract, filters));
+
+      if (filters.type === 'bill') {
+        result = result.filter(pi => Boolean(pi.bill_number));
+      }
 
       if (filters.search) {
         const s = filters.search.toLowerCase();
@@ -2266,18 +2731,20 @@ export const webBridge = {
       const currentUser = getWebUser();
       if (!currentUser?.id) throw new Error('Session expired or user not found. Please log in again.');
 
-      let finalNotes = data.notes || '';
+      let finalNotes = stripSubcontractTags(data.notes) || '';
       const pNum = (data.purchaseNumber || data.purchaseNo || '').trim();
       if (pNum && !finalNotes.toLowerCase().includes('purchase no')) {
         finalNotes = finalNotes ? `${finalNotes} | Purchase No: ${pNum}` : `Purchase No: ${pNum}`;
       }
+      const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC\//i.test(data.piNumber || ''));
+      finalNotes = encodeSubcontractText(finalNotes, isSub) || '';
 
       const isAdmin = isAdminUser(currentUser);
       const isApprovedExecution = approvedPis.has(data);
       if (!isAdmin && !isApprovedExecution) {
         let piNumber = data.piNumber;
         if (!piNumber || !piNumber.trim()) {
-          const next = await webBridge.finance.getNextNumber(data.applicantName);
+          const next = await webBridge.finance.getNextNumber(data.applicantName, { subcontract: isSub });
           piNumber = next?.data || next;
         }
         const approvalData = {
@@ -2602,9 +3069,10 @@ export const webBridge = {
       return true;
     }),
 
-    getNextNumber: (applicantName) => wrap(async () => {
+    getNextNumber: (applicantName, options = {}) => wrap(async () => {
       const supabase = getSupabase();
-      if (!supabase) return 'PI-001';
+      const isSub = Boolean(options?.subcontract);
+      if (!supabase) return isSub ? 'SC/PI-001' : 'PI-001';
       const year = new Date().getFullYear();
       let prefix = 'KADAL';
       if (applicantName) {
@@ -2614,15 +3082,17 @@ export const webBridge = {
           if (letters.length >= 2 && letters.length <= 6) prefix = letters;
         }
       }
-      const pattern = `${prefix}/KADAL/${year}/%`;
-      const seqKey = `seq:pi:${prefix}:${year}`;
+      const head = isSub ? `SC/${prefix}/KADAL/${year}` : `${prefix}/KADAL/${year}`;
+      const pattern = `${head}/%`;
+      const seqKey = isSub ? `seq:sc_pi:${prefix}:${year}` : `seq:pi:${prefix}:${year}`;
+      const seqIdx = isSub ? 4 : 3;
 
       let maxSeq = 0;
       const { data } = await supabase.from('proforma_invoices').select('pi_number').ilike('pi_number', pattern);
       (data || []).forEach(row => {
         const parts = (row.pi_number || '').split('/');
-        if (parts.length >= 4) {
-          const seq = parseInt(parts[3], 10);
+        if (parts.length > seqIdx) {
+          const seq = parseInt(parts[seqIdx], 10);
           if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
         }
       });
@@ -2642,7 +3112,7 @@ export const webBridge = {
       // Ensure uniqueness
       let isUnique = false;
       while (!isUnique) {
-        const candidate = `${prefix}/KADAL/${year}/${nextSeq}`;
+        const candidate = `${head}/${nextSeq}`;
         const { data: exist } = await supabase.from('proforma_invoices').select('id').eq('pi_number', candidate).limit(1);
         if (!exist || exist.length === 0) {
           isUnique = true;
@@ -2660,12 +3130,13 @@ export const webBridge = {
         });
       } catch (e) { }
 
-      return `${prefix}/KADAL/${year}/${nextSeq}`;
+      return `${head}/${nextSeq}`;
     }),
 
-    getNextBillNumber: (applicantName) => wrap(async () => {
+    getNextBillNumber: (applicantName, options = {}) => wrap(async () => {
       const supabase = getSupabase();
-      if (!supabase) return 'KA/BILL-001';
+      const isSub = Boolean(options?.subcontract);
+      if (!supabase) return isSub ? 'SC-KA/BILL-001' : 'KA/BILL-001';
       const year = new Date().getFullYear();
       let prefix = 'KADAL';
       if (applicantName) {
@@ -2675,19 +3146,20 @@ export const webBridge = {
           if (letters.length >= 2 && letters.length <= 6) prefix = letters;
         }
       }
-      const pattern = `KA/${prefix}/KADAL/${year}/%`;
-      const patternLegacy = `${prefix}/KADAL/${year}/%`;
-      const seqKey = `seq:bill:${prefix}:${year}`;
+      const billHead = isSub ? `SC-KA/${prefix}/KADAL/${year}` : `KA/${prefix}/KADAL/${year}`;
+      const pattern = `${billHead}/%`;
+      const patternLegacy = isSub ? `SC/${prefix}/KADAL/${year}/%` : `${prefix}/KADAL/${year}/%`;
+      const seqKey = isSub ? `seq:sc_bill:${prefix}:${year}` : `seq:bill:${prefix}:${year}`;
 
       let maxSeq = 0;
       const { data } = await supabase.from('proforma_invoices').select('bill_number').not('bill_number', 'is', null).or(`bill_number.ilike.${pattern},bill_number.ilike.${patternLegacy}`);
       (data || []).forEach(row => {
         const parts = (row.bill_number || '').split('/');
-        if (parts[0] === 'KA' && parts.length >= 5) {
+        if ((parts[0] === 'KA' || parts[0] === 'SC-KA') && parts.length >= 5) {
           const seq = parseInt(parts[4], 10);
           if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
         } else if (parts.length >= 4) {
-          const seq = parseInt(parts[3], 10);
+          const seq = parseInt(parts[parts.length - 1], 10);
           if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
         }
       });
@@ -2705,7 +3177,7 @@ export const webBridge = {
 
       let isUnique = false;
       while (!isUnique) {
-        const candidate = `KA/${prefix}/KADAL/${year}/${nextSeq}`;
+        const candidate = `${billHead}/${nextSeq}`;
         const { data: exist } = await supabase.from('proforma_invoices').select('id').eq('bill_number', candidate).limit(1);
         if (!exist || exist.length === 0) {
           isUnique = true;
@@ -2722,7 +3194,7 @@ export const webBridge = {
         });
       } catch (e) { }
 
-      return `KA/${prefix}/KADAL/${year}/${nextSeq}`;
+      return `${billHead}/${nextSeq}`;
     }),
 
     getUsedChallanIds: () => wrap(async () => {

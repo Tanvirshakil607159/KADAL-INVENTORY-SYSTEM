@@ -1,5 +1,11 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const {
+  isSubcontractIssue,
+  encodeSubcontractText,
+  stripSubcontractTags,
+  matchesScope,
+} = require('../../../shared/subcontract-utils');
 
 function extractProdIds(record) {
   if (!record) return [];
@@ -26,8 +32,8 @@ function extractProdIds(record) {
 
 function cleanRemarks(remarks) {
   if (!remarks) return null;
-  const clean = String(remarks).replace(/\[PRODUCED_ITEM_IDS:[^\]]+\]/g, '').trim();
-  return clean || null;
+  const withoutProd = String(remarks).replace(/\[PRODUCED_ITEM_IDS:[^\]]+\]/g, '').trim();
+  return stripSubcontractTags(withoutProd);
 }
 
 async function fetchAllSupabase(queryBuilder, pageSize = 1000) {
@@ -68,14 +74,20 @@ const IssuesRepo = {
       }
 
       const data = await fetchAllSupabase(query);
-      return data.map(r => ({
-        ...r,
-        target_item_ids: extractProdIds(r),
-        remarks: cleanRemarks(r.remarks),
-        created_by_name: r.users?.full_name,
-        item_count: (r.issue_items || []).length,
-        total_quantity: (r.issue_items || []).reduce((s, i) => s + i.quantity, 0),
-      }));
+      return data.map(r => {
+        const isSub = isSubcontractIssue(r);
+        return {
+          ...r,
+          _raw_remarks: r.remarks,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
+          target_item_ids: extractProdIds(r),
+          remarks: cleanRemarks(r.remarks),
+          created_by_name: r.users?.full_name,
+          item_count: (r.issue_items || []).length,
+          total_quantity: (r.issue_items || []).reduce((s, i) => s + i.quantity, 0),
+        };
+      }).filter(r => matchesScope(r.is_subcontract, filters));
     }
 
     let where = []; let params = [];
@@ -100,11 +112,17 @@ const IssuesRepo = {
       ORDER BY iss.created_at DESC
     `).all(...params);
 
-    return rows.map(r => ({
-      ...r,
-      target_item_ids: extractProdIds(r),
-      remarks: cleanRemarks(r.remarks)
-    }));
+    return rows.map(r => {
+      const isSub = isSubcontractIssue(r);
+      return {
+        ...r,
+        _raw_remarks: r.remarks,
+        is_subcontract: isSub,
+        isSubcontract: isSub,
+        target_item_ids: extractProdIds(r),
+        remarks: cleanRemarks(r.remarks)
+      };
+    }).filter(r => matchesScope(r.is_subcontract, filters));
   },
 
   async findExistingIssuesForTargetItems(targetItemIds = []) {
@@ -203,6 +221,8 @@ const IssuesRepo = {
 
         // Preserve raw_remarks for frontend fallback extraction
         iss._raw_remarks = rawRemarks;
+        iss.is_subcontract = isSubcontractIssue({ ...iss, _raw_remarks: rawRemarks });
+        iss.isSubcontract = iss.is_subcontract;
       }
       return iss;
     }
@@ -245,11 +265,13 @@ const IssuesRepo = {
 
       // Preserve raw_remarks for frontend fallback extraction
       iss._raw_remarks = rawRemarks;
+      iss.is_subcontract = isSubcontractIssue({ ...iss, _raw_remarks: rawRemarks });
+      iss.isSubcontract = iss.is_subcontract;
     }
     return iss;
   },
 
-  async create({ issueId, issueType, recipientId, recipientName, issueDate, expectedReturnDate, remarks, createdBy, items, isReturnable, producedItemId, producedItemIds }) {
+  async create({ issueId, issueType, recipientId, recipientName, issueDate, expectedReturnDate, remarks, createdBy, items, isReturnable, producedItemId, producedItemIds, isSubcontract }) {
     const isRet = isReturnable === undefined ? true : !!isReturnable;
     const initialStatus = !isRet ? 'RETURNED' : 'PENDING';
 
@@ -259,11 +281,15 @@ const IssuesRepo = {
     const firstProdId = prodIdsArray[0] || (producedItemId ? Number(producedItemId) : null);
     const prodIdsStr = prodIdsArray.length > 0 ? JSON.stringify(prodIdsArray) : null;
 
-    let formattedRemarks = remarks || '';
+    let formattedRemarks = stripSubcontractTags(remarks) || '';
     if (prodIdsArray.length > 0) {
       formattedRemarks = String(formattedRemarks).replace(/\[PRODUCED_ITEM_IDS:[^\]]+\]/g, '').trim();
       const tag = `[PRODUCED_ITEM_IDS:${prodIdsArray.join(',')}]`;
       formattedRemarks = formattedRemarks ? `${formattedRemarks} ${tag}` : tag;
+    }
+    const isSub = Boolean(isSubcontract || /^SC-ISS-/i.test(issueId || ''));
+    if (isSub) {
+      formattedRemarks = encodeSubcontractText(formattedRemarks, true) || '';
     }
 
     if (isCloudEnabled()) {

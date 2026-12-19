@@ -1,4 +1,10 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
+const { isSubcontractGatePass, matchesScope } = require('../../../shared/subcontract-utils');
+
+function seqAfterPrefix(number, head) {
+  if (!number || !number.toUpperCase().startsWith(head.toUpperCase())) return NaN;
+  return parseInt(number.slice(head.length), 10);
+}
 
 const GatePassRepo = {
   async getAll(filters = {}) {
@@ -10,7 +16,14 @@ const GatePassRepo = {
       if (filters.search) query = query.ilike('gate_pass_number', `%${filters.search}%`);
       const { data, error } = await query;
       if (error) throw error;
-      return data.map(gp => ({ ...gp, created_by_name: gp.users?.full_name }));
+      return data
+        .map(gp => ({
+          ...gp,
+          is_subcontract: isSubcontractGatePass(gp),
+          isSubcontract: isSubcontractGatePass(gp),
+          created_by_name: gp.users?.full_name,
+        }))
+        .filter(gp => matchesScope(gp.is_subcontract, filters));
     }
 
     let where = []; let params = [];
@@ -21,7 +34,13 @@ const GatePassRepo = {
       FROM gate_passes gp 
       LEFT JOIN users u ON gp.created_by = u.id 
       ${w} ORDER BY gp.created_at DESC LIMIT 500
-    `).all(...params);
+    `).all(...params)
+      .map(gp => ({
+        ...gp,
+        is_subcontract: isSubcontractGatePass(gp),
+        isSubcontract: isSubcontractGatePass(gp),
+      }))
+      .filter(gp => matchesScope(gp.is_subcontract, filters));
   },
 
   async getById(id) {
@@ -131,7 +150,8 @@ const GatePassRepo = {
   async getNextNumber(prefix = 'GP') {
     const today = new Date();
     const dateStr = today.getFullYear().toString() + (today.getMonth()+1).toString().padStart(2,'0') + today.getDate().toString().padStart(2,'0');
-    const pattern = `${prefix}-${dateStr}-%`;
+    const head = `${prefix}-${dateStr}-`;
+    const pattern = `${head}%`;
     
     if (isCloudEnabled()) {
       const { data } = await getSupabase()
@@ -140,24 +160,18 @@ const GatePassRepo = {
         .ilike('gate_pass_number', pattern);
       let maxSeq = 0;
       (data || []).forEach(row => {
-        const parts = row.gate_pass_number.split('-');
-        if (parts.length >= 3) {
-          const seq = parseInt(parts[2], 10);
-          if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
-        }
+        const seq = seqAfterPrefix(row.gate_pass_number, head);
+        if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
       });
-      return `${prefix}-${dateStr}-${(maxSeq + 1).toString().padStart(4, '0')}`;
+      return `${head}${(maxSeq + 1).toString().padStart(4, '0')}`;
     }
 
     const rows = dbPrepare(`SELECT gate_pass_number FROM gate_passes WHERE gate_pass_number LIKE ?`).all(pattern);
     
     let maxSeq = 0;
     rows.forEach(row => {
-      const parts = row.gate_pass_number.split('-');
-      if (parts.length >= 3) {
-        const seq = parseInt(parts[2], 10);
-        if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
-      }
+      const seq = seqAfterPrefix(row.gate_pass_number, head);
+      if (!isNaN(seq) && seq > maxSeq) maxSeq = seq;
     });
     
     let nextSeq = maxSeq + 1;

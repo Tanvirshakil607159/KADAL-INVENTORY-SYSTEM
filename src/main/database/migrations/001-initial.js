@@ -360,6 +360,15 @@ function runMigrations(db) {
     db.run("INSERT INTO _migrations (name) VALUES ('040-add-track-number-to-challans')");
     console.log('[DB] Migration 040-add-track-number-to-challans applied successfully');
   }
+
+  // NEW MIGRATION: 041-add-subcontract-module
+  const applied41 = db.exec("SELECT * FROM _migrations WHERE name = '041-add-subcontract-module'");
+  if (applied41.length === 0 || applied41[0].values.length === 0) {
+    console.log('[DB] Running migration: 041-add-subcontract-module');
+    applyFortyFirstMigration(db);
+    db.run("INSERT INTO _migrations (name) VALUES ('041-add-subcontract-module')");
+    console.log('[DB] Migration 041-add-subcontract-module applied successfully');
+  }
 }
 
 // Warehouse transfers log a 'TRANSFER' stock transaction, but the original table only allowed
@@ -1271,5 +1280,28 @@ function applyThirtyNinthMigration(db) {
 function applyFortiethMigration(db) {
   try { db.run(`ALTER TABLE challans ADD COLUMN truck_number TEXT`); } catch (e) {}
   try { db.run(`ALTER TABLE challans ADD COLUMN track_number TEXT`); } catch (e) {}
+}
+
+function applyFortyFirstMigration(db) {
+  try { db.run(`ALTER TABLE items ADD COLUMN is_subcontract INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
+  try { db.run(`ALTER TABLE items ADD COLUMN subcontract_role TEXT`); } catch (e) {}
+  try { db.run(`ALTER TABLE items ADD COLUMN subcontract_client TEXT`); } catch (e) {}
+  try { db.run(`ALTER TABLE items ADD COLUMN subcontract_ref TEXT`); } catch (e) {}
+  try { db.run(`ALTER TABLE proforma_invoices ADD COLUMN is_subcontract INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
+  try { db.run(`ALTER TABLE issues ADD COLUMN is_subcontract INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
+  try { db.run(`ALTER TABLE challans ADD COLUMN is_subcontract INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
+  try { db.run(`ALTER TABLE gate_passes ADD COLUMN is_subcontract INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
+
+  try {
+    const rolesRes = db.exec("SELECT id, name, permissions FROM roles WHERE name IN ('Super Admin', 'Admin')");
+    if (rolesRes.length > 0 && rolesRes[0].values.length > 0) {
+      for (const [id, , permsStr] of rolesRes[0].values) {
+        let perms = {};
+        try { perms = JSON.parse(permsStr || '{}'); } catch (e) { perms = {}; }
+        perms.subcontract = 'rw';
+        db.run('UPDATE roles SET permissions = ? WHERE id = ?', [JSON.stringify(perms), id]);
+      }
+    }
+  } catch (e) {}
 }
 

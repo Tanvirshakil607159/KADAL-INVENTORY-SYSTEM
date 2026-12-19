@@ -1,6 +1,14 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { normalizeBuyerName } = require('../../utils/buyer-normalizer');
 const ItemPriceTiersRepo = require('./item-price-tiers');
+const {
+  normalizeItemSubcontract,
+  encodeSubcontractItemNotes,
+  extractSubcontractItemMeta,
+  isSubcontractItem,
+  matchesScope,
+  stripSubcontractTags,
+} = require('../../../shared/subcontract-utils');
 
 async function fetchAll(queryBuilder, pageSize = 1000) {
   let allData = [];
@@ -133,10 +141,10 @@ const ItemsRepo = {
       }
 
       // Map Supabase relation format to match local format
-      return data.map(i => {
+      let mapped = data.map(i => {
         const itemTiers = tiersMap[i.id] || [];
         const itemIssues = issueMap[i.id];
-        return {
+        return normalizeItemSubcontract({
           ...i,
           category_name: i.categories?.name,
           supplier_name: i.suppliers?.name,
@@ -144,8 +152,13 @@ const ItemsRepo = {
             ? [...itemIssues].sort((a, b) => a.localeCompare(undefined, { numeric: true, sensitivity: 'base' })).join(', ') 
             : null,
           price_tiers: itemTiers.length > 0 ? itemTiers : (Number(i.current_stock) > 0 ? [{ quantity: i.current_stock, unit_price: i.unit_price, currency: i.currency, conversion_rate: i.conversion_rate }] : [])
-        };
-      });
+        });
+      }).filter(i => matchesScope(i.is_subcontract, filters));
+      if (filters.subcontractRole) {
+        const wantRole = String(filters.subcontractRole).toUpperCase();
+        mapped = mapped.filter(i => i.subcontract_role === wantRole);
+      }
+      return mapped;
     }
 
     // Local Fallback
@@ -222,14 +235,14 @@ const ItemsRepo = {
           if (n && n.trim()) set.add(n.trim());
         });
       }
-      return {
+      return normalizeItemSubcontract({
         ...i,
         issue_numbers: set.size > 0 
           ? [...set].sort((a, b) => a.localeCompare(undefined, { numeric: true, sensitivity: 'base' })).join(', ') 
           : null,
         price_tiers: itemTiers.length > 0 ? itemTiers : (Number(i.current_stock) > 0 ? [{ quantity: i.current_stock, unit_price: i.unit_price, currency: i.currency, conversion_rate: i.conversion_rate }] : [])
-      };
-    });
+      });
+    }).filter(i => matchesScope(i.is_subcontract, filters) && (!filters.subcontractRole || i.subcontract_role === String(filters.subcontractRole).toUpperCase()));
   },
 
   async getById(id) {
@@ -241,23 +254,23 @@ const ItemsRepo = {
         .single();
       if (error) throw error;
       const tiers = await ItemPriceTiersRepo.getActiveByItem(id);
-      return {
+      return normalizeItemSubcontract({
         ...data,
         category_name: data.categories?.name,
         supplier_name: data.suppliers?.name,
         price_tiers: tiers.length > 0 ? tiers : (Number(data.current_stock) > 0 ? [{ quantity: data.current_stock, unit_price: data.unit_price, currency: data.currency, conversion_rate: data.conversion_rate }] : [])
-      };
+      });
     }
     const item = dbPrepare(`SELECT i.*, c.name as category_name, s.name as supplier_name FROM items i LEFT JOIN categories c ON i.category_id = c.id LEFT JOIN suppliers s ON i.supplier_id = s.id WHERE i.id = ?`).get(id);
     if (!item) return null;
     const tiers = await ItemPriceTiersRepo.getActiveByItem(id);
-    return {
+    return normalizeItemSubcontract({
       ...item,
       price_tiers: tiers.length > 0 ? tiers : (Number(item.current_stock) > 0 ? [{ quantity: item.current_stock, unit_price: item.unit_price, currency: item.currency, conversion_rate: item.conversion_rate }] : [])
-    };
+    });
   },
 
-  async search(query) {
+  async search(query, filters = {}) {
     if (isCloudEnabled()) {
       const { data, error } = await getSupabase()
         .from('items')
@@ -271,30 +284,38 @@ const ItemsRepo = {
       const tiersMap = await ItemPriceTiersRepo.getAllActiveGrouped();
       return data.map(i => {
         const itemTiers = tiersMap[i.id] || [];
-        return {
+        return normalizeItemSubcontract({
           ...i,
           category_name: i.categories?.name,
           price_tiers: itemTiers.length > 0 ? itemTiers : (Number(i.current_stock) > 0 ? [{ quantity: i.current_stock, unit_price: i.unit_price, currency: i.currency, conversion_rate: i.conversion_rate }] : [])
-        };
-      });
+        });
+      }).filter(i => matchesScope(i.is_subcontract, filters));
     }
     const s = `%${query}%`;
     const rows = dbPrepare(`SELECT i.*, c.name as category_name FROM items i LEFT JOIN categories c ON i.category_id = c.id WHERE i.is_active = 1 AND (i.name LIKE ? OR i.item_code LIKE ? OR i.color LIKE ? OR i.size LIKE ? OR i.buyer_name LIKE ? OR i.style_name LIKE ? OR i.purchase_no LIKE ? OR i.order_number LIKE ?) ORDER BY i.name ASC LIMIT 50`).all(s, s, s, s, s, s, s, s);
     const tiersMap = await ItemPriceTiersRepo.getAllActiveGrouped();
     return rows.map(i => {
       const itemTiers = tiersMap[i.id] || [];
-      return {
+      return normalizeItemSubcontract({
         ...i,
         price_tiers: itemTiers.length > 0 ? itemTiers : (Number(i.current_stock) > 0 ? [{ quantity: i.current_stock, unit_price: i.unit_price, currency: i.currency, conversion_rate: i.conversion_rate }] : [])
-      };
-    });
+      });
+    }).filter(i => matchesScope(i.is_subcontract, filters));
   },
 
   async create(data) {
-    const finalCode = data.itemCode || await this.getNextCode();
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-\d+/i.test(data.itemCode || ''));
+    const finalCode = data.itemCode || await this.getNextCode(null, { subcontract: isSub });
     // Normalize buyer name to canonical format
     const normalizedBuyer = data.buyerName ? normalizeBuyerName(data.buyerName) : null;
     const conversionRate = data.currency === 'USD' ? (Number(data.conversionRate) || null) : null;
+    const encodedNotes = encodeSubcontractItemNotes(data.notes, {
+      isSubcontract: isSub,
+      subcontractRole: data.subcontractRole || data.subcontract_role,
+      subcontractClient: data.subcontractClient || data.subcontract_client,
+      subcontractRef: data.subcontractRef || data.subcontract_ref,
+      sourceType: data.sourceType,
+    });
     
     if (isCloudEnabled()) {
       const { data: inserted, error } = await getSupabase()
@@ -310,7 +331,7 @@ const ItemsRepo = {
           opening_stock: data.openingStock || 0,
           current_stock: data.openingStock || 0,
           min_stock_level: data.minStockLevel || 0,
-          notes: data.notes || null,
+          notes: encodedNotes || null,
           buyer_name: normalizedBuyer,
           style_name: data.styleName || null,
           purchase_no: data.purchaseNo || null,
@@ -335,7 +356,7 @@ const ItemsRepo = {
     }
 
     const insertedId = dbPrepare(`INSERT INTO items (item_code, name, category_id, size, color, unit, supplier_id, opening_stock, current_stock, min_stock_level, notes, buyer_name, style_name, purchase_no, order_number, order_quantity, unit_price, currency, conversion_rate, source_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      finalCode, data.name, data.categoryId||null, data.size||null, data.color||null, data.unit||'pcs', data.supplierId||null, data.openingStock||0, data.openingStock||0, data.minStockLevel||0, data.notes||null, normalizedBuyer, data.styleName||null, data.purchaseNo||null, data.orderNumber||null, data.orderQuantity||0, data.unitPrice||0, data.currency||'BDT', conversionRate, data.sourceType||'SOURCE'
+      finalCode, data.name, data.categoryId||null, data.size||null, data.color||null, data.unit||'pcs', data.supplierId||null, data.openingStock||0, data.openingStock||0, data.minStockLevel||0, encodedNotes||null, normalizedBuyer, data.styleName||null, data.purchaseNo||null, data.orderNumber||null, data.orderQuantity||0, data.unitPrice||0, data.currency||'BDT', conversionRate, data.sourceType||'SOURCE'
     ).lastInsertRowid;
 
     if (data.openingStock && Number(data.openingStock) > 0) {
@@ -352,6 +373,27 @@ const ItemsRepo = {
     // Normalize buyer name to canonical format
     const normalizedBuyer = data.buyerName ? normalizeBuyerName(data.buyerName) : null;
     const conversionRate = data.currency === 'USD' ? (Number(data.conversionRate) || null) : null;
+
+    let existingMeta = { isSubcontract: false, subcontractRole: null, subcontractClient: '', subcontractRef: '' };
+    try {
+      const existing = await this.getById(id);
+      if (existing) existingMeta = extractSubcontractItemMeta(existing);
+    } catch (e) {}
+
+    const isSub = data.isSubcontract !== undefined || data.is_subcontract !== undefined
+      ? Boolean(data.isSubcontract || data.is_subcontract)
+      : existingMeta.isSubcontract;
+    const encodedNotes = encodeSubcontractItemNotes(data.notes, {
+      isSubcontract: isSub,
+      subcontractRole: data.subcontractRole || data.subcontract_role || existingMeta.subcontractRole,
+      subcontractClient: data.subcontractClient !== undefined
+        ? data.subcontractClient
+        : (data.subcontract_client !== undefined ? data.subcontract_client : existingMeta.subcontractClient),
+      subcontractRef: data.subcontractRef !== undefined
+        ? data.subcontractRef
+        : (data.subcontract_ref !== undefined ? data.subcontract_ref : existingMeta.subcontractRef),
+      sourceType: data.sourceType,
+    });
     
     if (isCloudEnabled()) {
       const { error } = await getSupabase()
@@ -364,7 +406,7 @@ const ItemsRepo = {
           unit: data.unit || 'pcs',
           supplier_id: data.supplierId || null,
           min_stock_level: data.minStockLevel || 0,
-          notes: data.notes || null,
+          notes: encodedNotes || null,
           buyer_name: normalizedBuyer,
           style_name: data.styleName || null,
           purchase_no: data.purchaseNo || null,
@@ -381,7 +423,7 @@ const ItemsRepo = {
       return true;
     }
     return dbPrepare(`UPDATE items SET name=?, category_id=?, size=?, color=?, unit=?, supplier_id=?, min_stock_level=?, notes=?, buyer_name=?, style_name=?, purchase_no=?, order_number=?, order_quantity=?, unit_price=?, currency=?, conversion_rate=?, source_type=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
-      data.name, data.categoryId||null, data.size||null, data.color||null, data.unit||'pcs', data.supplierId||null, data.minStockLevel||0, data.notes||null, normalizedBuyer, data.styleName||null, data.purchaseNo||null, data.orderNumber||null, data.orderQuantity||0, data.unitPrice||0, data.currency||'BDT', conversionRate, data.sourceType||'SOURCE', id
+      data.name, data.categoryId||null, data.size||null, data.color||null, data.unit||'pcs', data.supplierId||null, data.minStockLevel||0, encodedNotes||null, normalizedBuyer, data.styleName||null, data.purchaseNo||null, data.orderNumber||null, data.orderQuantity||0, data.unitPrice||0, data.currency||'BDT', conversionRate, data.sourceType||'SOURCE', id
     );
   },
 
@@ -707,15 +749,16 @@ const ItemsRepo = {
     return found ? { id: 'pending' } : null;
   },
 
-  async getDistinctValues() {
+  async getDistinctValues(filters = {}) {
     if (isCloudEnabled()) {
       // Fetching all items across pages to avoid Supabase 1,000 row truncation limit
-      const data = await fetchAll(
+      const rawData = await fetchAll(
         getSupabase()
           .from('items')
-          .select('name, color, size, style_name, purchase_no, order_number, buyer_name, notes')
+          .select('item_code, name, color, size, style_name, purchase_no, order_number, buyer_name, notes')
           .eq('is_active', true)
       );
+      const data = rawData.filter(i => matchesScope(isSubcontractItem(i), filters));
 
       // Efficient unique extraction
       const res = { names: new Set(), colors: new Set(), sizes: new Set(), styles: new Set(), purchases: new Set(), orders: new Set(), buyers: new Set(), notes: new Set() };
@@ -728,7 +771,8 @@ const ItemsRepo = {
         if (i.purchase_no) res.purchases.add(i.purchase_no);
         if (i.order_number) res.orders.add(i.order_number);
         if (i.buyer_name) res.buyers.add(i.buyer_name);
-        if (i.notes) res.notes.add(i.notes);
+        const cleanNote = stripSubcontractTags(i.notes);
+        if (cleanNote) res.notes.add(cleanNote);
       });
 
       const cData = await fetchAll(
@@ -754,62 +798,86 @@ const ItemsRepo = {
       };
     }
 
-    const names = dbPrepare("SELECT DISTINCT name FROM items WHERE is_active = 1 AND name IS NOT NULL ORDER BY name").all().map(r => r.name);
-    const colors = dbPrepare("SELECT DISTINCT color FROM items WHERE is_active = 1 AND color IS NOT NULL AND color != '' ORDER BY color").all().map(r => r.color);
-    const sizes = dbPrepare("SELECT DISTINCT size FROM items WHERE is_active = 1 AND size IS NOT NULL AND size != '' ORDER BY size").all().map(r => r.size);
-    const styles = dbPrepare("SELECT DISTINCT style_name FROM items WHERE is_active = 1 AND style_name IS NOT NULL AND style_name != '' ORDER BY style_name").all().map(r => r.style_name);
-    const purchases = dbPrepare("SELECT DISTINCT purchase_no FROM items WHERE is_active = 1 AND purchase_no IS NOT NULL AND purchase_no != '' ORDER BY purchase_no").all().map(r => r.purchase_no);
-    const orders = dbPrepare("SELECT DISTINCT order_number FROM items WHERE is_active = 1 AND order_number IS NOT NULL AND order_number != '' ORDER BY order_number").all().map(r => r.order_number);
-    const buyers = dbPrepare("SELECT DISTINCT buyer_name FROM items WHERE is_active = 1 AND buyer_name IS NOT NULL AND buyer_name != '' ORDER BY buyer_name").all().map(r => r.buyer_name);
-    const notes = dbPrepare("SELECT DISTINCT notes FROM items WHERE is_active = 1 AND notes IS NOT NULL AND notes != '' ORDER BY notes").all().map(r => r.notes);
+    const allItems = dbPrepare("SELECT item_code, name, color, size, style_name, purchase_no, order_number, buyer_name, notes FROM items WHERE is_active = 1").all()
+      .filter(i => matchesScope(isSubcontractItem(i), filters));
+    const names = [...new Set(allItems.map(r => r.name).filter(Boolean))].sort();
+    const colors = [...new Set(allItems.map(r => r.color).filter(Boolean))].sort();
+    const sizes = [...new Set(allItems.map(r => r.size).filter(Boolean))].sort();
+    const styles = [...new Set(allItems.map(r => r.style_name).filter(Boolean))].sort();
+    const purchases = [...new Set(allItems.map(r => r.purchase_no).filter(Boolean))].sort();
+    const orders = [...new Set(allItems.map(r => r.order_number).filter(Boolean))].sort();
+    const buyers = [...new Set(allItems.map(r => r.buyer_name).filter(Boolean))].sort();
+    const notes = [...new Set(allItems.map(r => stripSubcontractTags(r.notes)).filter(Boolean))].sort();
     const receivers = dbPrepare("SELECT DISTINCT receiver_name FROM challans WHERE receiver_name IS NOT NULL AND TRIM(receiver_name) != '' ORDER BY receiver_name").all().map(r => r.receiver_name);
     return { names, colors, sizes, styles, purchases, orders, buyers, notes, receivers };
   },
 
-  async getNextCode(excludeApprovalId = null) {
+  async getNextCode(excludeApprovalId = null, options = {}) {
+    let resolvedExcludeId = excludeApprovalId;
+    let resolvedOptions = options || {};
+    if (typeof excludeApprovalId === 'object' && excludeApprovalId !== null) {
+      resolvedOptions = excludeApprovalId;
+      resolvedExcludeId = excludeApprovalId.excludeApprovalId || null;
+    }
+
+    const isSub = Boolean(resolvedOptions.subcontract);
+    const codePrefix = isSub ? 'SC' : 'KADAL';
+    const codeRegex = isSub ? /^SC-(\d+)$/i : /KADAL-(\d+)/i;
+
     let maxSeq = 0;
 
     if (isCloudEnabled()) {
       const supabase = getSupabase();
 
-      // 1. Check most recent items by auto-incrementing id (newest items always have highest id)
-      const { data: recentById } = await supabase
-        .from('items')
-        .select('item_code')
-        .order('id', { ascending: false })
-        .limit(50);
-
-      (recentById || []).forEach(i => {
-        if (!i.item_code) return;
-        const m = i.item_code.match(/KADAL-(\d+)/i);
-        if (m) {
-          const num = parseInt(m[1], 10);
-          if (num > maxSeq) maxSeq = num;
-        }
-      });
-
-      // 2. Unlimited multi-magnitude check: scan dynamically from higher digit lengths downward
-      // This ensures that no matter how large the sequence number becomes (5, 6, 7, 8, 9+ digits),
-      // the true maximum is always found directly without any truncation or row limit
-      const currentDigits = maxSeq > 0 ? String(maxSeq).length : 4;
-      const maxDigitsToCheck = Math.max(currentDigits + 2, 8);
-
-      for (let digits = maxDigitsToCheck; digits >= Math.max(currentDigits, 4); digits--) {
-        const pattern = 'KADAL-' + '_'.repeat(digits);
-        const { data } = await supabase
+      if (isSub) {
+        const scItems = await fetchAll(
+          supabase.from('items').select('item_code').ilike('item_code', 'SC-%')
+        ).catch(() => []);
+        (scItems || []).forEach(i => {
+          const m = String(i.item_code || '').match(codeRegex);
+          if (m) {
+            const num = parseInt(m[1], 10);
+            if (!isNaN(num) && num > maxSeq) maxSeq = num;
+          }
+        });
+      } else {
+        // 1. Check most recent items by auto-incrementing id (newest items always have highest id)
+        const { data: recentById } = await supabase
           .from('items')
           .select('item_code')
-          .like('item_code', pattern)
-          .order('item_code', { ascending: false })
-          .limit(1);
+          .order('id', { ascending: false })
+          .limit(50);
 
-        if (data && data.length > 0) {
-          const m = data[0].item_code.match(/KADAL-(\d+)/i);
+        (recentById || []).forEach(i => {
+          if (!i.item_code) return;
+          const m = i.item_code.match(codeRegex);
           if (m) {
             const num = parseInt(m[1], 10);
             if (num > maxSeq) maxSeq = num;
           }
-          break; // Found the highest digit group
+        });
+
+        // 2. Unlimited multi-magnitude check: scan dynamically from higher digit lengths downward
+        const currentDigits = maxSeq > 0 ? String(maxSeq).length : 4;
+        const maxDigitsToCheck = Math.max(currentDigits + 2, 8);
+
+        for (let digits = maxDigitsToCheck; digits >= Math.max(currentDigits, 4); digits--) {
+          const pattern = 'KADAL-' + '_'.repeat(digits);
+          const { data } = await supabase
+            .from('items')
+            .select('item_code')
+            .like('item_code', pattern)
+            .order('item_code', { ascending: false })
+            .limit(1);
+
+          if (data && data.length > 0) {
+            const m = data[0].item_code.match(codeRegex);
+            if (m) {
+              const num = parseInt(m[1], 10);
+              if (num > maxSeq) maxSeq = num;
+            }
+            break; // Found the highest digit group
+          }
         }
       }
 
@@ -819,8 +887,8 @@ const ItemsRepo = {
         .select('id, data')
         .eq('type', 'CREATE_ITEM')
         .eq('status', 'PENDING');
-      if (excludeApprovalId) {
-        pQuery = pQuery.neq('id', excludeApprovalId);
+      if (resolvedExcludeId) {
+        pQuery = pQuery.neq('id', resolvedExcludeId);
       }
       const { data: pending } = await pQuery;
       
@@ -828,7 +896,7 @@ const ItemsRepo = {
         pending.forEach(a => {
           const d = typeof a.data === 'string' ? JSON.parse(a.data) : a.data;
           if (d && d.itemCode) {
-            const m = d.itemCode.match(/KADAL-(\d+)/i);
+            const m = d.itemCode.match(codeRegex);
             if (m) {
               const num = parseInt(m[1], 10);
               if (num > maxSeq) maxSeq = num;
@@ -837,29 +905,39 @@ const ItemsRepo = {
         });
       }
     } else {
-      // Local SQLite: Query maximum sequence across the entire table with no limits
-      const row = dbPrepare(`
-        SELECT MAX(CAST(SUBSTR(item_code, 7) AS INTEGER)) AS max_seq
-        FROM items
-        WHERE item_code LIKE 'KADAL-%'
-          AND SUBSTR(item_code, 7) GLOB '[0-9]*'
-      `).get();
-      if (row && row.max_seq && row.max_seq > maxSeq) {
-        maxSeq = row.max_seq;
+      if (isSub) {
+        const rows = dbPrepare("SELECT item_code FROM items WHERE item_code LIKE 'SC-%'").all();
+        rows.forEach(r => {
+          const m = String(r.item_code || '').match(codeRegex);
+          if (m) {
+            const num = parseInt(m[1], 10);
+            if (!isNaN(num) && num > maxSeq) maxSeq = num;
+          }
+        });
+      } else {
+        const row = dbPrepare(`
+          SELECT MAX(CAST(SUBSTR(item_code, 7) AS INTEGER)) AS max_seq
+          FROM items
+          WHERE item_code LIKE 'KADAL-%'
+            AND SUBSTR(item_code, 7) GLOB '[0-9]*'
+        `).get();
+        if (row && row.max_seq && row.max_seq > maxSeq) {
+          maxSeq = row.max_seq;
+        }
       }
 
       // Check pending approvals locally
       let sql = "SELECT id, data FROM approvals WHERE type = 'CREATE_ITEM' AND status = 'PENDING'";
       const params = [];
-      if (excludeApprovalId) {
+      if (resolvedExcludeId) {
         sql += " AND id != ?";
-        params.push(excludeApprovalId);
+        params.push(resolvedExcludeId);
       }
       const pending = dbPrepare(sql).all(...params);
       pending.forEach(a => {
         const d = typeof a.data === 'string' ? JSON.parse(a.data) : a.data;
         if (d && d.itemCode) {
-          const m = d.itemCode.match(/KADAL-(\d+)/i);
+          const m = d.itemCode.match(codeRegex);
           if (m) {
             const num = parseInt(m[1], 10);
             if (num > maxSeq) maxSeq = num;
@@ -870,13 +948,13 @@ const ItemsRepo = {
 
     let nextSeq = maxSeq + 1;
     let digits = Math.max(4, String(nextSeq).length);
-    let candidateCode = `KADAL-${nextSeq.toString().padStart(digits, '0')}`;
+    let candidateCode = `${codePrefix}-${nextSeq.toString().padStart(digits, '0')}`;
 
     // Safety loop: guarantee uniqueness before returning
-    while (await this.checkCodeExists(candidateCode, null, { excludeApprovalId, checkPending: true })) {
+    while (await this.checkCodeExists(candidateCode, null, { excludeApprovalId: resolvedExcludeId, checkPending: true })) {
       nextSeq++;
       digits = Math.max(4, String(nextSeq).length);
-      candidateCode = `KADAL-${nextSeq.toString().padStart(digits, '0')}`;
+      candidateCode = `${codePrefix}-${nextSeq.toString().padStart(digits, '0')}`;
     }
 
     return candidateCode;

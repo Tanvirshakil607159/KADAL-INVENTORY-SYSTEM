@@ -30,6 +30,7 @@ export default function UserFormModal({ data, onSaved }) {
         requisition: form.perms.requisition ? 'rw' : 'none',
         issue: form.perms.issue ? 'rw' : 'none',
         production: form.perms.production ? 'rw' : 'none',
+        subcontract: form.perms.subcontract ? 'rw' : 'none',
         reports: form.perms.reports ? 'rw' : 'none',
         settings: form.perms.settings ? 'rw' : 'none',
         settings_company: form.perms.settings_company ? 'rw' : 'none',
@@ -90,7 +91,7 @@ export default function UserFormModal({ data, onSaved }) {
             <select className="form-select" value={form.roleId} onChange={e => {
               const rid = parseInt(e.target.value);
               const role = roles.find(r => r.id === rid);
-              let newPerms = { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, reports: false, settings: false, settings_company: false, settings_users: false, settings_categories: false, settings_units: false, settings_suppliers: false, settings_buyers: false, settings_import: false, settings_sync: false, settings_recipients: false, settings_system: false, settings_appearance: true, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false };
+              let newPerms = { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, subcontract: false, reports: false, settings: false, settings_company: false, settings_users: false, settings_categories: false, settings_units: false, settings_suppliers: false, settings_buyers: false, settings_import: false, settings_sync: false, settings_recipients: false, settings_system: false, settings_appearance: true, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false };
               if (role) {
                 try {
                   const p = JSON.parse(role.permissions);
@@ -114,6 +115,9 @@ export default function UserFormModal({ data, onSaved }) {
                     requisition: p.requisition === 'rw' || p.requisition === true,
                     issue: p.issue === 'rw' || p.issue === true,
                     production: p.production === 'rw' || p.production === true,
+                    subcontract: Object.hasOwn(p, 'subcontract')
+                      ? (p.subcontract === 'rw' || p.subcontract === true)
+                      : (role.name === 'Super Admin' || role.name === 'Admin'),
                     reports: p.reports === 'r' || p.reports === 'rw' || p.reports === true,
                     settings: s,
                     settings_company: Object.hasOwn(p, 'settings_company') ? (p.settings_company === 'rw' || p.settings_company === true) : s,
@@ -200,6 +204,9 @@ export default function UserFormModal({ data, onSaved }) {
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
                 <input type="checkbox" checked={form.perms.production} onChange={e=>setForm(f=>({...f, perms: {...f.perms, production: e.target.checked}}))} /> Production
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={!!form.perms.subcontract} onChange={e=>setForm(f=>({...f, perms: {...f.perms, subcontract: e.target.checked}}))} /> Subcontract
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
                 <input type="checkbox" checked={form.perms.reports} onChange={e=>setForm(f=>({...f, perms: {...f.perms, reports: e.target.checked}}))} /> Reports

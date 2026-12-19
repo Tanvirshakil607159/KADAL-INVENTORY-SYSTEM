@@ -1,7 +1,7 @@
 import {
   LayoutDashboard, Package, ArrowDownUp, Hourglass, Warehouse,
   ClipboardList, PackageCheck, Landmark, CheckCircle, Truck, Send,
-  PackageOpen, Factory, BarChart3, Settings, HardDrive, PlusSquare
+  PackageOpen, Factory, Repeat, BarChart3, Settings, HardDrive, PlusSquare
 } from 'lucide-react';
 
 export const NAV_ITEMS = [
@@ -18,6 +18,7 @@ export const NAV_ITEMS = [
   { id: 'requisition', label: 'Requisition', title: 'Requisition', icon: Send },
   { id: 'issue', label: 'Issue', title: 'Inventory Issue', icon: PackageOpen },
   { id: 'production', label: 'Production', title: 'Production', icon: Factory },
+  { id: 'subcontract', label: 'Subcontract', title: 'Subcontract Management', icon: Repeat },
   { id: 'reports', label: 'Reports', title: 'Reports', icon: BarChart3 },
   { id: 'settings', label: 'Settings', title: 'Settings', icon: Settings },
   { id: 'backup', label: 'Backup & Restore', title: 'Backup & Restore', icon: HardDrive },
@@ -71,6 +72,11 @@ export function getVisibleNavItems(user, settings = {}) {
     if (hasExplicitPerm) {
       const val = permsObj[item.id] !== undefined ? permsObj[item.id] : permsObj[permKey];
       return val === 'rw' || val === true || val === 'r';
+    }
+
+    if (item.id === 'subcontract') {
+      const userRole = user?.roleName || user?.role_name || '';
+      return userRole === 'Super Admin' || userRole === 'Admin';
     }
 
     if (item.id === 'stock-in-out' && permsObj.inventory !== 'rw' && permsObj.inventory !== true) return false;

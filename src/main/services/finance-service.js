@@ -4,6 +4,7 @@ const AuthService = require('./auth-service');
 const PdfGenerator = require('../utils/pdf-generator');
 const SettingsRepo = require('../database/repositories/settings');
 const { numberToCurrencyWords } = require('../utils/number-to-words');
+const { isSubcontractPi } = require('../../shared/subcontract-utils');
 
 const FinanceService = {
   async getAll(filters) {
@@ -119,10 +120,11 @@ const FinanceService = {
     const sanitized = this._sanitizePayload(data, user?.id);
 
     // Non-admins always require Admin or Super Admin approval to create a new PI
+    const isSub = Boolean(sanitized.isSubcontract || sanitized.is_subcontract || /^SC\//i.test(sanitized.piNumber || ''));
     if (!isAdmin && !data._bypassApproval) {
       let piNumber = sanitized.piNumber;
       if (!piNumber || !piNumber.trim()) {
-        piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName);
+        piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName, { subcontract: isSub });
       }
       sanitized.piNumber = piNumber;
 
@@ -146,14 +148,15 @@ const FinanceService = {
   async _executeCreate(data) {
     const user = await AuthService.getCurrentUser();
     const sanitized = this._sanitizePayload(data, user?.id);
+    const isSub = Boolean(sanitized.isSubcontract || sanitized.is_subcontract || /^SC\//i.test(sanitized.piNumber || ''));
 
     let piNumber = sanitized.piNumber;
     if (!piNumber || !piNumber.trim()) {
-      piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName);
+      piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName, { subcontract: isSub });
     } else {
       const existing = await FinanceRepo.getByNumber(piNumber);
       if (existing) {
-        piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName);
+        piNumber = await FinanceRepo.getNextNumber(sanitized.applicantName, { subcontract: isSub });
       }
     }
     sanitized.piNumber = piNumber;
@@ -313,12 +316,12 @@ const FinanceService = {
     return { success: true };
   },
 
-  async getNextNumber(applicantName) {
-    return await FinanceRepo.getNextNumber(applicantName);
+  async getNextNumber(applicantName, options) {
+    return await FinanceRepo.getNextNumber(applicantName, options);
   },
 
-  async getNextBillNumber(applicantName) {
-    return await FinanceRepo.getNextBillNumber(applicantName);
+  async getNextBillNumber(applicantName, options) {
+    return await FinanceRepo.getNextBillNumber(applicantName, options);
   },
 
   async getUsedChallanIds() {
@@ -327,6 +330,7 @@ const FinanceService = {
 
   async getPiReconciliation(id) {
     const user = await AuthService.getCurrentUser();
+    const targetPi = await FinanceRepo.getById(id).catch(() => null);
     if (user) {
       const isAdmin = ['Admin', 'Super Admin'].includes(user?.roleName) || ['Admin', 'Super Admin'].includes(user?.role_name);
       if (!isAdmin) {
@@ -334,7 +338,8 @@ const FinanceService = {
         try {
           perms = typeof user.permissions === 'string' ? JSON.parse(user.permissions) : (user.permissions || {});
         } catch (e) {}
-        const canReconcile = perms.finance_reconciliation === 'rw' || perms.finance_reconciliation === true || perms.reconciliation === 'rw' || perms.reconciliation === true || perms.pi_reconciliation === 'rw' || perms.pi_reconciliation === true;
+        const canSubcontract = Boolean(targetPi && isSubcontractPi(targetPi) && (perms.subcontract === 'rw' || perms.subcontract === true));
+        const canReconcile = canSubcontract || perms.finance_reconciliation === 'rw' || perms.finance_reconciliation === true || perms.reconciliation === 'rw' || perms.reconciliation === true || perms.pi_reconciliation === 'rw' || perms.pi_reconciliation === true;
         if (!canReconcile) {
           throw new Error('Access denied: PI Reconciliation is restricted to Admins and assigned users.');
         }
@@ -345,6 +350,7 @@ const FinanceService = {
 
   async transferPiToBill(id, customBillNumber = null, customBillDate = null) {
     const user = await AuthService.getCurrentUser();
+    const targetPi = await FinanceRepo.getById(id).catch(() => null);
     if (user) {
       const isAdmin = ['Admin', 'Super Admin'].includes(user?.roleName) || ['Admin', 'Super Admin'].includes(user?.role_name);
       if (!isAdmin) {
@@ -352,7 +358,8 @@ const FinanceService = {
         try {
           perms = typeof user.permissions === 'string' ? JSON.parse(user.permissions) : (user.permissions || {});
         } catch (e) {}
-        const canReconcile = perms.finance_reconciliation === 'rw' || perms.finance_reconciliation === true || perms.reconciliation === 'rw' || perms.reconciliation === true || perms.pi_reconciliation === 'rw' || perms.pi_reconciliation === true;
+        const canSubcontract = Boolean(targetPi && isSubcontractPi(targetPi) && (perms.subcontract === 'rw' || perms.subcontract === true));
+        const canReconcile = canSubcontract || perms.finance_reconciliation === 'rw' || perms.finance_reconciliation === true || perms.reconciliation === 'rw' || perms.reconciliation === true || perms.pi_reconciliation === 'rw' || perms.pi_reconciliation === true;
         if (!canReconcile) {
           throw new Error('Access denied: Bill transfer requires PI Reconciliation permission.');
         }

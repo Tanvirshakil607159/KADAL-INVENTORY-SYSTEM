@@ -24,6 +24,7 @@ import ProductionPage from './pages/ProductionPage';
 import RequisitionPage from './pages/RequisitionPage';
 import FinancePage from './pages/FinancePage';
 import StockInOutPage from './pages/StockInOutPage';
+import SubcontractPage from './pages/SubcontractPage';
 import NotificationManager from './components/common/NotificationManager';
 import UpdateProgress from './components/common/UpdateProgress';
 import GlobalModalManager from './components/modals/GlobalModalManager';
@@ -193,6 +194,7 @@ export default function App() {
       case 'finance': return <FinancePage />;
       case 'issue': return <IssuePage />;
       case 'production': return <ProductionPage />;
+      case 'subcontract': return <SubcontractPage />;
       case 'requisition': return <RequisitionPage />;
       case 'settings': return <SettingsPage />;
       case 'backup': return <BackupPage />;

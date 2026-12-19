@@ -26,8 +26,9 @@ const IssueService = {
   async getById(id) { return await IssuesRepo.getById(id); },
   async getOutstandingItems(issueId) { return await IssuesRepo.getOutstandingItems(issueId); },
 
-  async getNextId() {
-    const prefix = SettingsRepo.get('issue_prefix') || 'ISS';
+  async getNextId(options = {}) {
+    const basePrefix = await SettingsRepo.get('issue_prefix') || 'ISS';
+    const prefix = options?.subcontract ? `SC-${basePrefix}` : basePrefix;
     return await IssuesRepo.getNextIssueId(prefix);
   },
 
@@ -203,7 +204,8 @@ const IssueService = {
     }
 
     const user = AuthService.getCurrentUser();
-    const issueId = await this.getNextId();
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract);
+    const issueId = await this.getNextId({ subcontract: isSub });
     let id;
 
     try {
@@ -220,6 +222,7 @@ const IssueService = {
         isReturnable: data.isReturnable,
         producedItemId: data.producedItemId,
         producedItemIds: data.producedItemIds,
+        isSubcontract: isSub,
       });
     } catch (err) {
       // Rollback all stock updates if issue creation fails

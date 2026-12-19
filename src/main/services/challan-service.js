@@ -19,8 +19,9 @@ const ChallanService = {
   async getById(id) { return await ChallansRepo.getById(id); },
   async getByNumber(number) { return await ChallansRepo.getByNumber(number); },
 
-  async getNextNumber() {
-    const prefix = await SettingsRepo.get('challan_prefix') || 'KA';
+  async getNextNumber(options = {}) {
+    const basePrefix = await SettingsRepo.get('challan_prefix') || 'KA';
+    const prefix = options?.subcontract ? `SC-${basePrefix}` : basePrefix;
     return await ChallansRepo.getNextNumber(prefix);
   },
 
@@ -37,6 +38,11 @@ const ChallanService = {
   },
 
   async create(data) {
+    if (!String(data?.receiverName || '').trim()) throw new Error('Receiver name is required');
+    const truckNumber = String(data?.truckNumber ?? data?.truck_number ?? data?.trackNumber ?? data?.track_number ?? '').trim();
+    if (!truckNumber) throw new Error('Truck Number is required');
+    const normalizedData = { ...data, truckNumber };
+
     const user = await AuthService.getCurrentUser();
     const isAdmin = ['Admin', 'Super Admin'].includes(user?.roleName) || ['Admin', 'Super Admin'].includes(user?.role_name);
     if (!isAdmin) {
@@ -44,11 +50,11 @@ const ChallanService = {
       const requireAll = await SettingsRepo.get('require_challan_approval') === 'true';
       
       if (requireAll) {
-        return await ApprovalService.createRequest('CREATE_CHALLAN', data);
+        return await ApprovalService.createRequest('CREATE_CHALLAN', normalizedData);
       }
 
       let needsApproval = false;
-      for (const item of data.items) {
+      for (const item of normalizedData.items) {
         const dbItem = await ItemsRepo.getById(item.itemId);
         if (dbItem && dbItem.order_quantity > 0) {
           const totalDelivered = await ChallansRepo.getTotalDelivered(item.itemId);
@@ -60,14 +66,16 @@ const ChallanService = {
       }
 
       if (needsApproval) {
-        return await ApprovalService.createRequest('CREATE_CHALLAN', data);
+        return await ApprovalService.createRequest('CREATE_CHALLAN', normalizedData);
       }
     }
-    return await this._executeCreate(data);
+    return await this._executeCreate(normalizedData);
   },
 
   async _executeCreate(data) {
-    if (!data.receiverName) throw new Error('Receiver name is required');
+    if (!String(data?.receiverName || '').trim()) throw new Error('Receiver name is required');
+    const truckNumber = String(data?.truckNumber ?? data?.truck_number ?? data?.trackNumber ?? data?.track_number ?? '').trim();
+    if (!truckNumber) throw new Error('Truck Number is required');
     if (!data.items || data.items.length === 0) throw new Error('At least one item is required');
 
     // 1. Validate initial stock availability and prepare stock changes
@@ -123,7 +131,9 @@ const ChallanService = {
     }
 
     const user = await AuthService.getCurrentUser();
-    const prefix = await SettingsRepo.get('challan_prefix') || 'KA';
+    const basePrefix = await SettingsRepo.get('challan_prefix') || 'KA';
+    const isSub = Boolean(data.isSubcontract || data.is_subcontract);
+    const prefix = isSub ? `SC-${basePrefix}` : basePrefix;
     
     let challanId;
     let challanNumber;
@@ -134,7 +144,9 @@ const ChallanService = {
         challanNumber = await ChallansRepo.getNextNumber(prefix);
         try {
           challanId = await ChallansRepo.create({
-            ...data, challanNumber,
+            ...data,
+            isSubcontract: isSub,
+            challanNumber,
             challanDate: data.challanDate || new Date().toISOString(),
             createdBy: user?.id,
           });

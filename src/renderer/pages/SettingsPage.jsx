@@ -244,6 +244,9 @@ function UserSettings() {
         requisition: rawPerms.requisition === 'rw' || rawPerms.requisition === true,
         issue: rawPerms.issue === 'rw' || rawPerms.issue === true,
         production: rawPerms.production === 'rw' || rawPerms.production === true,
+        subcontract: Object.hasOwn(rawPerms, 'subcontract')
+          ? (rawPerms.subcontract === 'rw' || rawPerms.subcontract === true)
+          : (u.role_name === 'Super Admin' || u.role_name === 'Admin'),
         reports: rawPerms.reports === 'r' || rawPerms.reports === 'rw' || rawPerms.reports === true,
         settings: rawPerms.settings === 'rw' || rawPerms.settings === true,
         settings_company: Object.hasOwn(rawPerms, 'settings_company') ? (rawPerms.settings_company === 'rw' || rawPerms.settings_company === true) : (rawPerms.settings === 'rw' || rawPerms.settings === true),
@@ -288,7 +291,7 @@ function UserSettings() {
 
   return (
     <div>
-      <div className="toolbar"><div className="toolbar-left"></div>{user?.permissions?.settings === 'rw' && <button className="btn btn-primary btn-sm" onClick={() => openModal('USER_FORM', { initialForm: { username: '', fullName: '', password: '', roleId: 2, perms: { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, reports: false, settings: false, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false } }, onSaved: load })}><Plus size={14} /> Add User</button>}</div>
+      <div className="toolbar"><div className="toolbar-left"></div>{user?.permissions?.settings === 'rw' && <button className="btn btn-primary btn-sm" onClick={() => openModal('USER_FORM', { initialForm: { username: '', fullName: '', password: '', roleId: 2, perms: { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, subcontract: false, reports: false, settings: false, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false } }, onSaved: load })}><Plus size={14} /> Add User</button>}</div>
       <div className="table-wrapper">
         <table className="data-table">
           <thead><tr><th>Username</th><th>Full Name</th><th>Role</th><th>Status</th><th>Last Login</th><th>Actions</th></tr></thead>

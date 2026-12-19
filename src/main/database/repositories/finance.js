@@ -1,6 +1,12 @@
 const { dbPrepare, dbTransaction, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
 const { numberToCurrencyWords } = require('../../utils/number-to-words');
+const {
+  isSubcontractPi,
+  encodeSubcontractText,
+  stripSubcontractTags,
+  matchesScope,
+} = require('../../../shared/subcontract-utils');
 
 function extractPrefix(name) {
   if (!name) return 'KADAL';
@@ -181,11 +187,14 @@ function toPiItemRow(it) {
 
 function normalizePi(pi) {
   if (!pi) return null;
+  const rawNotes = pi._raw_notes !== undefined ? pi._raw_notes : pi.notes;
+  const isSub = isSubcontractPi({ ...pi, _raw_notes: rawNotes });
+  const cleanedNotes = stripSubcontractTags(rawNotes);
   const rawItems = pi.items || pi.proforma_invoice_items || [];
   const items = rawItems.map((it, idx) => normalizePiItem(it, idx));
   let piPurchase = pi.purchase_no || pi.purchaseNo || '';
-  if (!piPurchase && pi.notes) {
-    const match = pi.notes.match(/Purchase(?:\s*No)?\s*[:=]\s*([^\n;]+)/i);
+  if (!piPurchase && cleanedNotes) {
+    const match = cleanedNotes.match(/Purchase(?:\s*No)?\s*[:=]\s*([^\n;|]+)/i);
     if (match) piPurchase = match[1].trim();
   }
   if (!piPurchase && items.length > 0) {
@@ -194,6 +203,10 @@ function normalizePi(pi) {
   }
   return {
     ...pi,
+    _raw_notes: rawNotes,
+    is_subcontract: isSub,
+    isSubcontract: isSub,
+    notes: cleanedNotes,
     purchase_no: piPurchase,
     purchaseNo: piPurchase,
     items,
@@ -377,7 +390,11 @@ const FinanceRepo = {
             is_100_percent_received: (allItemsFull || totalReceived >= totalOrdered) && totalOrdered > 0,
             can_transfer_to_bill: (allItemsFull || totalReceived >= totalOrdered) && totalOrdered > 0 && pi.status !== 'BILLED'
           });
-        });
+        }).filter(pi => matchesScope(pi.is_subcontract, filters));
+
+        if (filters.type === 'bill') {
+          result = result.filter(pi => Boolean(pi.bill_number));
+        }
 
         if (filters.search) {
           const s = filters.search.toLowerCase();
@@ -455,7 +472,7 @@ const FinanceRepo = {
         is_100_percent_received: is100PercentReceived,
         can_transfer_to_bill: is100PercentReceived && pi.status !== 'BILLED'
       });
-    });
+    }).filter(pi => matchesScope(pi.is_subcontract, filters));
   },
 
   async getById(id) {
@@ -596,11 +613,13 @@ const FinanceRepo = {
     const safeStatus = status || 'ACTIVE';
     const normalizedItems = (items || []).map((it, idx) => normalizePiItem(it, idx));
 
-    let finalNotes = notes || '';
+    let finalNotes = stripSubcontractTags(notes) || '';
     const pNum = (data.purchaseNumber || data.purchaseNo || '').trim();
     if (pNum && !finalNotes.toLowerCase().includes('purchase no')) {
       finalNotes = finalNotes ? `${finalNotes} | Purchase No: ${pNum}` : `Purchase No: ${pNum}`;
     }
+    const isSubPi = Boolean(data.isSubcontract || data.is_subcontract || /^SC\//i.test(piNumber || ''));
+    finalNotes = encodeSubcontractText(finalNotes, isSubPi) || '';
 
     if (isCloudEnabled()) {
       try {
@@ -797,6 +816,16 @@ const FinanceRepo = {
   },
 
   async update(id, data) {
+    let existingSub = false;
+    try {
+      const ex = await this.getById(id);
+      if (ex) existingSub = Boolean(ex.is_subcontract);
+    } catch (e) {}
+    if (data && data.notes !== undefined) {
+      data = { ...data, notes: encodeSubcontractText(data.notes, existingSub) };
+    } else if (data && (data.purchaseNumber !== undefined || data.purchaseNo !== undefined) && existingSub) {
+      // keep existing notes intact
+    }
     const hasItems = Array.isArray(data.items);
     const normalizedItems = hasItems ? data.items.map((it, idx) => normalizePiItem(it, idx)) : [];
 
@@ -994,11 +1023,14 @@ const FinanceRepo = {
     return true;
   },
 
-  async getNextNumber(applicantName) {
+  async getNextNumber(applicantName, options = {}) {
+    const isSub = Boolean(options?.subcontract);
     const year = new Date().getFullYear();
     const prefix = extractPrefix(applicantName); // e.g. KADWL
-    const pattern = `${prefix}/KADAL/${year}/%`;
-    const seqKey = `seq:pi:${prefix}:${year}`;
+    const head = isSub ? `SC/${prefix}/KADAL/${year}` : `${prefix}/KADAL/${year}`;
+    const pattern = `${head}/%`;
+    const seqKey = isSub ? `seq:sc_pi:${prefix}:${year}` : `seq:pi:${prefix}:${year}`;
+    const seqIdx = isSub ? 4 : 3;
 
     let maxDbSeq = 0;
     if (isCloudEnabled()) {
@@ -1010,8 +1042,8 @@ const FinanceRepo = {
 
         (data || []).forEach(row => {
           const parts = (row.pi_number || '').split('/');
-          if (parts.length >= 4) {
-            const seq = parseInt(parts[3], 10);
+          if (parts.length > seqIdx) {
+            const seq = parseInt(parts[seqIdx], 10);
             if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
           }
         });
@@ -1024,8 +1056,8 @@ const FinanceRepo = {
       const rows = dbPrepare(`SELECT pi_number FROM proforma_invoices WHERE pi_number LIKE ?`).all(pattern);
       rows.forEach(row => {
         const parts = (row.pi_number || '').split('/');
-        if (parts.length >= 4) {
-          const seq = parseInt(parts[3], 10);
+        if (parts.length > seqIdx) {
+          const seq = parseInt(parts[seqIdx], 10);
           if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
         }
       });
@@ -1040,7 +1072,7 @@ const FinanceRepo = {
     // Safety loop: ensure uniqueness across both cloud and local DB
     let isUnique = false;
     while (!isUnique) {
-      const candidate = `${prefix}/KADAL/${year}/${nextSeq}`;
+      const candidate = `${head}/${nextSeq}`;
       let exists = false;
 
       if (isCloudEnabled()) {
@@ -1093,15 +1125,17 @@ const FinanceRepo = {
     // Persist immediately: once generated, this sequence number is reserved and will not generate again!
     await saveTrackedSequence(seqKey, nextSeq);
 
-    return `${prefix}/KADAL/${year}/${nextSeq}`;
+    return `${head}/${nextSeq}`;
   },
 
-  async getNextBillNumber(applicantName) {
+  async getNextBillNumber(applicantName, options = {}) {
+    const isSub = Boolean(options?.subcontract);
     const year = new Date().getFullYear();
     const prefix = extractPrefix(applicantName);
-    const pattern = `KA/${prefix}/KADAL/${year}/%`;
-    const patternLegacy = `${prefix}/KADAL/${year}/%`;
-    const seqKey = `seq:bill:${prefix}:${year}`;
+    const billHead = isSub ? `SC-KA/${prefix}/KADAL/${year}` : `KA/${prefix}/KADAL/${year}`;
+    const pattern = `${billHead}/%`;
+    const patternLegacy = isSub ? `SC/${prefix}/KADAL/${year}/%` : `${prefix}/KADAL/${year}/%`;
+    const seqKey = isSub ? `seq:sc_bill:${prefix}:${year}` : `seq:bill:${prefix}:${year}`;
 
     let maxDbSeq = 0;
     if (isCloudEnabled()) {
@@ -1114,11 +1148,11 @@ const FinanceRepo = {
 
         (data || []).forEach(row => {
           const parts = (row.bill_number || '').split('/');
-          if (parts[0] === 'KA' && parts.length >= 5) {
+          if ((parts[0] === 'KA' || parts[0] === 'SC-KA') && parts.length >= 5) {
             const seq = parseInt(parts[4], 10);
             if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
           } else if (parts.length >= 4) {
-            const seq = parseInt(parts[3], 10);
+            const seq = parseInt(parts[parts.length - 1], 10);
             if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
           }
         });
@@ -1131,11 +1165,11 @@ const FinanceRepo = {
       const rows = dbPrepare(`SELECT bill_number FROM proforma_invoices WHERE bill_number LIKE ? OR bill_number LIKE ?`).all(pattern, patternLegacy);
       rows.forEach(row => {
         const parts = (row.bill_number || '').split('/');
-        if (parts[0] === 'KA' && parts.length >= 5) {
+        if ((parts[0] === 'KA' || parts[0] === 'SC-KA') && parts.length >= 5) {
           const seq = parseInt(parts[4], 10);
           if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
         } else if (parts.length >= 4) {
-          const seq = parseInt(parts[3], 10);
+          const seq = parseInt(parts[parts.length - 1], 10);
           if (!isNaN(seq) && seq > maxDbSeq) maxDbSeq = seq;
         }
       });
@@ -1146,7 +1180,7 @@ const FinanceRepo = {
 
     let isUnique = false;
     while (!isUnique) {
-      const candidate = `KA/${prefix}/KADAL/${year}/${nextSeq}`;
+      const candidate = `${billHead}/${nextSeq}`;
       let exists = false;
 
       if (isCloudEnabled()) {
@@ -1177,7 +1211,7 @@ const FinanceRepo = {
     // Persist immediately: once generated, this sequence number is reserved and will not generate again!
     await saveTrackedSequence(seqKey, nextSeq);
 
-    return `KA/${prefix}/KADAL/${year}/${nextSeq}`;
+    return `${billHead}/${nextSeq}`;
   },
 
   async getUsedChallanIds() {
@@ -1356,7 +1390,7 @@ const FinanceRepo = {
 
     const billNumber = (customBillNumber && customBillNumber.trim()) 
       ? customBillNumber.trim() 
-      : await this.getNextBillNumber(recon.pi.applicant_name);
+      : await this.getNextBillNumber(recon.pi.applicant_name, { subcontract: Boolean(recon.pi.is_subcontract) });
     const billDate = customBillDate || new Date().toISOString();
     const challanIds = recon.challans.map(c => c.id);
     const challanNumbers = recon.challans.map(c => c.challan_number).join(', ');

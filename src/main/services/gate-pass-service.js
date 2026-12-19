@@ -45,9 +45,11 @@ const GatePassService = {
     let gatePassId;
     let gatePassNumber;
     let attempts = 0;
+    const isSub = Boolean(data?.isSubcontract || data?.is_subcontract);
+    const gpPrefix = isSub ? 'SC-GP' : 'GP';
     
     while (attempts < 5) {
-      gatePassNumber = await GatePassRepo.getNextNumber();
+      gatePassNumber = await GatePassRepo.getNextNumber(gpPrefix);
       try {
         gatePassId = await GatePassRepo.create({
           gatePassNumber,
@@ -71,8 +73,8 @@ const GatePassService = {
     return { success: true, id: gatePassId, gatePassNumber };
   },
 
-  async getNextNumber() {
-    return await GatePassRepo.getNextNumber();
+  async getNextNumber(options = {}) {
+    return await GatePassRepo.getNextNumber(options?.subcontract ? 'SC-GP' : 'GP');
   },
 
   async exportPdf(id) {

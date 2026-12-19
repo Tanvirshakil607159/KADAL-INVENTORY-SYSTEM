@@ -226,16 +226,16 @@ function registerIpcHandlers() {
     return InventoryService.delete(id);
   }));
 
-  ipcMain.handle('items:search', wrapHandler((query) => {
-    return InventoryService.search(query);
+  ipcMain.handle('items:search', wrapHandler((query, filters) => {
+    return InventoryService.search(query, filters);
   }));
 
-  ipcMain.handle('items:getDistinctValues', wrapHandler(() => {
-    return ItemsRepo.getDistinctValues();
+  ipcMain.handle('items:getDistinctValues', wrapHandler((filters) => {
+    return ItemsRepo.getDistinctValues(filters);
   }));
 
-  ipcMain.handle('items:getNextCode', wrapHandler(() => {
-    return ItemsRepo.getNextCode();
+  ipcMain.handle('items:getNextCode', wrapHandler((options) => {
+    return ItemsRepo.getNextCode(null, options);
   }));
 
   ipcMain.handle('items:updateTier', wrapHandler((tierId, data) => {
@@ -280,8 +280,8 @@ function registerIpcHandlers() {
     return ChallanService.cancel(id, reason);
   }));
 
-  ipcMain.handle('challans:getNextNumber', wrapHandler(() => {
-    return ChallanService.getNextNumber();
+  ipcMain.handle('challans:getNextNumber', wrapHandler((options) => {
+    return ChallanService.getNextNumber(options);
   }));
 
   ipcMain.handle('challans:getFieldSuggestions', wrapHandler((field, query) => {
@@ -382,8 +382,8 @@ function registerIpcHandlers() {
   ipcMain.handle('gatePass:exportPdf', wrapHandler((id) => {
     return GatePassService.exportPdf(id);
   }));
-  ipcMain.handle('gatePass:getNextNumber', wrapHandler(() => {
-    return GatePassService.getNextNumber();
+  ipcMain.handle('gatePass:getNextNumber', wrapHandler((options) => {
+    return GatePassService.getNextNumber(options);
   }));
   ipcMain.handle('gatePass:getUsedChallanIds', wrapHandler(async () => {
     return await GatePassRepo.getUsedChallanIds();
@@ -819,7 +819,7 @@ function registerIpcHandlers() {
   ipcMain.handle('issues:getById', wrapHandler((id) => IssueService.getById(id)));
   ipcMain.handle('issues:create', wrapHandler((data) => IssueService.create(data)));
   ipcMain.handle('issues:addItems', wrapHandler((data) => IssueService.addItems(data)));
-  ipcMain.handle('issues:getNextId', wrapHandler(() => IssueService.getNextId()));
+  ipcMain.handle('issues:getNextId', wrapHandler((options) => IssueService.getNextId(options)));
   ipcMain.handle('issues:getOutstandingItems', wrapHandler((issueId) => IssueService.getOutstandingItems(issueId)));
   ipcMain.handle('issues:delete', wrapHandler((id) => IssueService.deleteIssue(id)));
 
@@ -983,12 +983,12 @@ function registerIpcHandlers() {
     return true;
   }));
 
-  ipcMain.handle('finance:getNextNumber', wrapHandler((applicantName) => {
-    return FinanceService.getNextNumber(applicantName);
+  ipcMain.handle('finance:getNextNumber', wrapHandler((applicantName, options) => {
+    return FinanceService.getNextNumber(applicantName, options);
   }));
 
-  ipcMain.handle('finance:getNextBillNumber', wrapHandler((applicantName) => {
-    return FinanceService.getNextBillNumber(applicantName);
+  ipcMain.handle('finance:getNextBillNumber', wrapHandler((applicantName, options) => {
+    return FinanceService.getNextBillNumber(applicantName, options);
   }));
 
   ipcMain.handle('finance:getUsedChallanIds', wrapHandler(() => {

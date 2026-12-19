@@ -1,6 +1,14 @@
 import { getSupabase } from './supabase-client';
 import { syncItemToSupabasePis } from '../../shared/pi-item-sync.mjs';
 import { numberToCurrencyWords } from '../utils/numberToWords';
+import {
+  normalizeItemSubcontract,
+  encodeSubcontractItemNotes,
+  extractSubcontractItemMeta,
+  isSubcontractItem,
+  matchesScope,
+  stripSubcontractTags,
+} from '../../shared/subcontract-utils.mjs';
 
 // Canonical buyer names — the "correct" format for each known buyer
 const CANONICAL_BUYERS = [
@@ -109,10 +117,10 @@ export const inventoryApi = {
       } catch (e) {}
 
       const data = await fetchAll(query.order('name'));
-      return data.map(i => {
+      let mapped = data.map(i => {
         const itemTiers = tiersMap[i.id] || [];
         const itemIssues = issueMap[i.id];
-        return {
+        return normalizeItemSubcontract({
           ...i,
           category_name: i.categories?.name,
           supplier_name: i.suppliers?.name,
@@ -120,8 +128,13 @@ export const inventoryApi = {
             ? [...itemIssues].sort((a, b) => a.localeCompare(undefined, { numeric: true, sensitivity: 'base' })).join(', ') 
             : null,
           price_tiers: itemTiers.length > 0 ? itemTiers : (Number(i.current_stock) > 0 ? [{ quantity: i.current_stock, unit_price: i.unit_price, currency: i.currency, conversion_rate: i.conversion_rate }] : [])
-        };
-      });
+        });
+      }).filter(i => matchesScope(i.is_subcontract, filters));
+      if (filters.subcontractRole) {
+        const wantRole = String(filters.subcontractRole).toUpperCase();
+        mapped = mapped.filter(i => i.subcontract_role === wantRole);
+      }
+      return mapped;
     },
     getById: async (id) => {
       const supabase = getSupabase();
@@ -132,14 +145,22 @@ export const inventoryApi = {
         const { data: tiers } = await supabase.from('item_price_tiers').select('*').eq('item_id', id).gt('quantity', 0).order('created_at', { ascending: true });
         if (tiers) itemTiers = tiers;
       } catch (e) {}
-      return {
+      return normalizeItemSubcontract({
         ...data,
         category_name: data.categories?.name,
         supplier_name: data.suppliers?.name,
         price_tiers: itemTiers.length > 0 ? itemTiers : (Number(data.current_stock) > 0 ? [{ quantity: data.current_stock, unit_price: data.unit_price, currency: data.currency, conversion_rate: data.conversion_rate }] : [])
-      };
+      });
     },
     create: async (data) => {
+      const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-\d+/i.test(data.itemCode || ''));
+      const encodedNotes = encodeSubcontractItemNotes(data.notes, {
+        isSubcontract: isSub,
+        subcontractRole: data.subcontractRole || data.subcontract_role,
+        subcontractClient: data.subcontractClient || data.subcontract_client,
+        subcontractRef: data.subcontractRef || data.subcontract_ref,
+        sourceType: data.sourceType,
+      });
       const mapped = {
         item_code: data.itemCode,
         name: data.name,
@@ -151,7 +172,7 @@ export const inventoryApi = {
         opening_stock: data.openingStock || 0,
         current_stock: data.openingStock || 0,
         min_stock_level: data.minStockLevel || 0,
-        notes: data.notes || null,
+        notes: encodedNotes || null,
         buyer_name: data.buyerName ? normalizeBuyerName(data.buyerName) : null,
         style_name: data.styleName || null,
         purchase_no: data.purchaseNo || null,
@@ -239,6 +260,22 @@ export const inventoryApi = {
         .eq('id', id)
         .maybeSingle();
 
+      const existingMeta = extractSubcontractItemMeta(existingItem);
+      const isSub = data.isSubcontract !== undefined || data.is_subcontract !== undefined
+        ? Boolean(data.isSubcontract || data.is_subcontract)
+        : existingMeta.isSubcontract;
+      const encodedNotes = encodeSubcontractItemNotes(data.notes, {
+        isSubcontract: isSub,
+        subcontractRole: data.subcontractRole || data.subcontract_role || existingMeta.subcontractRole,
+        subcontractClient: data.subcontractClient !== undefined
+          ? data.subcontractClient
+          : (data.subcontract_client !== undefined ? data.subcontract_client : existingMeta.subcontractClient),
+        subcontractRef: data.subcontractRef !== undefined
+          ? data.subcontractRef
+          : (data.subcontract_ref !== undefined ? data.subcontract_ref : existingMeta.subcontractRef),
+        sourceType: data.sourceType,
+      });
+
       const mapped = {
         name: data.name,
         category_id: data.categoryId || null,
@@ -247,7 +284,7 @@ export const inventoryApi = {
         unit: data.unit || 'pcs',
         supplier_id: data.supplierId || null,
         min_stock_level: data.minStockLevel || 0,
-        notes: data.notes || null,
+        notes: encodedNotes || null,
         buyer_name: data.buyerName ? normalizeBuyerName(data.buyerName) : null,
         style_name: data.styleName || null,
         purchase_no: data.purchaseNo || null,
@@ -297,54 +334,68 @@ export const inventoryApi = {
       }
       return true;
     },
-    getNextCode: async () => {
+    getNextCode: async (options = {}) => {
       const supabase = getSupabase();
-      if (!supabase) return 'KADAL-0001';
+      const isSub = Boolean(options?.subcontract);
+      const codePrefix = isSub ? 'SC' : 'KADAL';
+      const codeRegex = isSub ? /^SC-(\d+)$/i : /KADAL-(\d+)/i;
+      if (!supabase) return `${codePrefix}-0001`;
 
       let maxSeq = 0;
 
-      // 1. Check most recent items by auto-incrementing id
-      const { data: recentById } = await supabase
-        .from('items')
-        .select('item_code')
-        .order('id', { ascending: false })
-        .limit(50);
-
-      (recentById || []).forEach(i => {
-        if (!i.item_code) return;
-        const m = i.item_code.match(/KADAL-(\d+)/i);
-        if (m) {
-          const num = parseInt(m[1], 10);
-          if (num > maxSeq) maxSeq = num;
-        }
-      });
-
-      // 2. Unlimited multi-magnitude check across digit lengths
-      const currentDigits = maxSeq > 0 ? String(maxSeq).length : 4;
-      const maxDigitsToCheck = Math.max(currentDigits + 2, 8);
-
-      for (let digits = maxDigitsToCheck; digits >= Math.max(currentDigits, 4); digits--) {
-        const pattern = 'KADAL-' + '_'.repeat(digits);
-        const { data } = await supabase
+      if (isSub) {
+        const scItems = await fetchAll(supabase.from('items').select('item_code').ilike('item_code', 'SC-%')).catch(() => []);
+        (scItems || []).forEach(i => {
+          const m = String(i.item_code || '').match(codeRegex);
+          if (m) {
+            const num = parseInt(m[1], 10);
+            if (!isNaN(num) && num > maxSeq) maxSeq = num;
+          }
+        });
+      } else {
+        // 1. Check most recent items by auto-incrementing id
+        const { data: recentById } = await supabase
           .from('items')
           .select('item_code')
-          .like('item_code', pattern)
-          .order('item_code', { ascending: false })
-          .limit(1);
+          .order('id', { ascending: false })
+          .limit(50);
 
-        if (data && data.length > 0) {
-          const m = data[0].item_code.match(/KADAL-(\d+)/i);
+        (recentById || []).forEach(i => {
+          if (!i.item_code) return;
+          const m = i.item_code.match(codeRegex);
           if (m) {
             const num = parseInt(m[1], 10);
             if (num > maxSeq) maxSeq = num;
           }
-          break;
+        });
+
+        // 2. Unlimited multi-magnitude check across digit lengths
+        const currentDigits = maxSeq > 0 ? String(maxSeq).length : 4;
+        const maxDigitsToCheck = Math.max(currentDigits + 2, 8);
+
+        for (let digits = maxDigitsToCheck; digits >= Math.max(currentDigits, 4); digits--) {
+          const pattern = 'KADAL-' + '_'.repeat(digits);
+          const { data } = await supabase
+            .from('items')
+            .select('item_code')
+            .like('item_code', pattern)
+            .order('item_code', { ascending: false })
+            .limit(1);
+
+          if (data && data.length > 0) {
+            const m = data[0].item_code.match(codeRegex);
+            if (m) {
+              const num = parseInt(m[1], 10);
+              if (num > maxSeq) maxSeq = num;
+            }
+            break;
+          }
         }
       }
 
       let nextSeq = maxSeq + 1;
       let digits = Math.max(4, String(nextSeq).length);
-      let candidateCode = `KADAL-${nextSeq.toString().padStart(digits, '0')}`;
+      let candidateCode = `${codePrefix}-${nextSeq.toString().padStart(digits, '0')}`;
 
       let exists = true;
       while (exists) {
@@ -352,7 +403,7 @@ export const inventoryApi = {
         if (check && check.length > 0) {
           nextSeq++;
           digits = Math.max(4, String(nextSeq).length);
-          candidateCode = `KADAL-${nextSeq.toString().padStart(digits, '0')}`;
+          candidateCode = `${codePrefix}-${nextSeq.toString().padStart(digits, '0')}`;
         } else {
           exists = false;
         }
@@ -360,13 +411,14 @@ export const inventoryApi = {
 
       return candidateCode;
     },
-    getDistinctValues: async () => {
+    getDistinctValues: async (filters = {}) => {
       const supabase = getSupabase();
-      const data = await fetchAll(
+      const rawData = await fetchAll(
         supabase.from('items')
-          .select('name, color, size, style_name, purchase_no, order_number, buyer_name, notes')
+          .select('item_code, name, color, size, style_name, purchase_no, order_number, buyer_name, notes')
           .eq('is_active', true)
       );
+      const data = rawData.filter(i => matchesScope(isSubcontractItem(i), filters));
       const res = { names: new Set(), colors: new Set(), sizes: new Set(), styles: new Set(), purchases: new Set(), orders: new Set(), buyers: new Set(), notes: new Set() };
       data.forEach(i => {
         if (i.name) res.names.add(i.name);
@@ -376,7 +428,8 @@ export const inventoryApi = {
         if (i.purchase_no) res.purchases.add(i.purchase_no);
         if (i.order_number) res.orders.add(i.order_number);
         if (i.buyer_name) res.buyers.add(i.buyer_name);
-        if (i.notes) res.notes.add(i.notes);
+        const cleanNote = stripSubcontractTags(i.notes);
+        if (cleanNote) res.notes.add(cleanNote);
       });
       const cData = await fetchAll(
         supabase.from('challans')

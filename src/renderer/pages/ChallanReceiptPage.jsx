@@ -105,7 +105,7 @@ export default function ChallanReceiptPage() {
   const loadChallans = useCallback(async () => {
     setLoading(true);
     try {
-      const filters = { status: 'ACTIVE', onlyWithPi: true };
+      const filters = { status: 'ACTIVE', onlyWithPi: true, includeSubcontract: true };
       if (dateFrom) filters.dateFrom = dateFrom;
       if (dateTo) filters.dateTo = dateTo;
       if (search.trim()) filters.search = search.trim();

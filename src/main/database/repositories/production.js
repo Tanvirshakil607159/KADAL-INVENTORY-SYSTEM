@@ -1,5 +1,6 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const IssuesRepo = require('./issues');
+const { isSubcontractIssue, matchesScope } = require('../../../shared/subcontract-utils');
 
 const ProductionRepo = {
   async getAll(filters = {}) {
@@ -7,7 +8,7 @@ const ProductionRepo = {
       const supabase = getSupabase();
       let query = supabase.from('factory_production').select(`
         *,
-        issues (issue_id, recipient_name, issue_date)
+        issues (issue_id, recipient_name, issue_date, remarks)
       `).order('created_at', { ascending: false });
 
       const { data, error } = await query;
@@ -34,8 +35,11 @@ const ProductionRepo = {
 
       return data.map(r => {
         const prodItem = itemsMap[r.product_item_id];
+        const isSub = isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks });
         return {
           ...r,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
           issue_id: r.issues?.issue_id,
           recipient_name: r.issues?.recipient_name,
           issue_date: r.issues?.issue_date,
@@ -51,11 +55,11 @@ const ProductionRepo = {
           category_id: prodItem?.category_id || null,
           category_name: prodItem?.categories?.name || ''
         };
-      });
+      }).filter(r => matchesScope(r.is_subcontract, filters));
     }
 
     return dbPrepare(`
-      SELECT fp.*, iss.issue_id, iss.recipient_name, iss.issue_date,
+      SELECT fp.*, iss.issue_id, iss.recipient_name, iss.issue_date, iss.remarks as issue_remarks,
         COALESCE(NULLIF(fp.product_name, ''), it.name) as product_name,
         it.item_code as product_code,
         it.style_name,
@@ -72,7 +76,10 @@ const ProductionRepo = {
       LEFT JOIN items it ON fp.product_item_id = it.id
       LEFT JOIN categories cat ON it.category_id = cat.id
       ORDER BY fp.created_at DESC
-    `).all();
+    `).all().map(r => {
+      const isSub = isSubcontractIssue({ issue_id: r.issue_id, remarks: r.issue_remarks });
+      return { ...r, is_subcontract: isSub, isSubcontract: isSub };
+    }).filter(r => matchesScope(r.is_subcontract, filters));
   },
 
   async getById(id) {
