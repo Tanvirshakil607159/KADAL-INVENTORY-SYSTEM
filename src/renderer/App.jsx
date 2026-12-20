@@ -208,8 +208,8 @@ export default function App() {
       <div className="app-layout">
         <Sidebar />
         <div className="main-content">
-          <TabBar />
           <TopBar />
+          <TabBar />
           <NotificationManager />
           <UpdateProgress />
           <div className="page-content">

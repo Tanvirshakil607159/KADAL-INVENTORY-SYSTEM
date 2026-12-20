@@ -167,62 +167,68 @@ export default function ChallanPage() {
 
   const selectedPi = availablePis.find(p => p.id === Number(selectedPiId));
 
-  // Policy: Auto-detect and link to PI if any item in challan belongs to an active PI
+  // Multi-PI Policy: Map EVERY item in challan to its actual owner PI line (piItemId + piNumber),
+  // allowing items from multiple PIs on one Challan while reconciling each strictly against its own PI.
   useEffect(() => {
     if (!challanItems || challanItems.length === 0 || !availablePis || availablePis.length === 0) return;
 
-    let foundMatchingPi = null;
-    let matchedItemName = '';
+    let firstMatchingPi = null;
+    let firstMatchedItemName = '';
+    let needsUpdate = false;
 
-    for (const ci of challanItems) {
-      const itId = ci.itemId || ci.id;
-      if (!itId) continue;
+    const updatedItems = challanItems.map(ci => {
+      const itId = Number(ci.itemId || ci.id);
+      if (!itId) return ci;
 
-      const p = availablePis.find(pi => 
-        (pi.items || []).some(piIt => (piIt.itemId || piIt.item_id) === itId)
-      );
+      // Prefer currently selected PI if this item belongs to it; otherwise find its real owner PI
+      let ownerPi = selectedPi && (selectedPi.items || []).some(piIt => Number(piIt.itemId || piIt.item_id) === itId)
+        ? selectedPi
+        : availablePis.find(pi => (pi.items || []).some(piIt => Number(piIt.itemId || piIt.item_id) === itId));
 
-      if (p) {
-        foundMatchingPi = p;
-        matchedItemName = ci.itemName || 'Item';
-        break;
-      }
-    }
-
-    if (foundMatchingPi) {
-      if (Number(selectedPiId) !== foundMatchingPi.id) {
-        setSelectedPiId(foundMatchingPi.id);
-        setChallanForm(prev => ({
-          ...prev,
-          piId: foundMatchingPi.id,
-          receiverId: prev.receiverId || foundMatchingPi.recipient_id || null,
-          receiverName: prev.receiverName || foundMatchingPi.applicant_name || '',
-          receiverAddress: prev.receiverAddress || foundMatchingPi.applicant_address || '',
-          notes: prev.notes || `Against PI #${foundMatchingPi.pi_number}${foundMatchingPi.buyer ? ` (Buyer: ${foundMatchingPi.buyer})` : ''}`
-        }));
-        addToast('info', `Item "${matchedItemName}" is in PI #${foundMatchingPi.pi_number}. Challan automatically linked!`);
-      }
-
-      // Ensure matching items have piItemId set
-      let needsUpdate = false;
-      const updatedItems = challanItems.map(ci => {
-        const itId = ci.itemId || ci.id;
-        const matchedPiIt = (foundMatchingPi.items || []).find(piIt => (piIt.itemId || piIt.item_id) === itId);
-        if (matchedPiIt && ci.piItemId !== matchedPiIt.id) {
+      if (ownerPi) {
+        if (!firstMatchingPi) {
+          firstMatchingPi = ownerPi;
+          firstMatchedItemName = ci.itemName || 'Item';
+        }
+        const matchedPiIt = (ownerPi.items || []).find(piIt => Number(piIt.itemId || piIt.item_id) === itId);
+        if (matchedPiIt && (ci.piItemId !== matchedPiIt.id || ci.piNumber !== ownerPi.pi_number)) {
           needsUpdate = true;
           return {
             ...ci,
-            piItemId: matchedPiIt.id
+            piItemId: matchedPiIt.id,
+            piId: ownerPi.id,
+            piNumber: ownerPi.pi_number,
           };
         }
-        return ci;
-      });
-
-      if (needsUpdate) {
-        setChallanItems(updatedItems);
+      } else if (ci.piItemId || ci.piNumber) {
+        needsUpdate = true;
+        return { ...ci, piItemId: null, piId: null, piNumber: null };
       }
+      return ci;
+    });
+
+    if (firstMatchingPi && !selectedPiId) {
+      setSelectedPiId(firstMatchingPi.id);
+      setChallanForm(prev => ({
+        ...prev,
+        piId: firstMatchingPi.id,
+        receiverId: prev.receiverId || firstMatchingPi.recipient_id || null,
+        receiverName: prev.receiverName || firstMatchingPi.applicant_name || '',
+        receiverAddress: prev.receiverAddress || firstMatchingPi.applicant_address || '',
+        notes: prev.notes || `Against PI #${firstMatchingPi.pi_number}${firstMatchingPi.buyer ? ` (Buyer: ${firstMatchingPi.buyer})` : ''}`
+      }));
+      addToast('info', `Item "${firstMatchedItemName}" is in PI #${firstMatchingPi.pi_number}. Challan automatically linked!`);
     }
-  }, [challanItems, availablePis, selectedPiId, addToast, setChallanForm, setChallanItems]);
+
+    if (needsUpdate) {
+      setChallanItems(updatedItems);
+    }
+  }, [challanItems, availablePis, selectedPiId, selectedPi, addToast, setChallanForm, setChallanItems]);
+
+  const distinctItemPiNumbers = Array.from(new Set([
+    ...(selectedPi?.pi_number ? [selectedPi.pi_number] : []),
+    ...(challanItems || []).map(ci => ci.piNumber).filter(Boolean),
+  ]));
 
   const handlePiSelect = (piIdStr) => {
     const pId = piIdStr ? Number(piIdStr) : null;
@@ -455,7 +461,11 @@ export default function ChallanPage() {
               <p>No: {challanNumber}</p>
               <p>Date: {new Date().toLocaleDateString('en-GB')}</p>
               {challanForm?.truckNumber && <p style={{ fontWeight: 600 }}>Truck No: {challanForm.truckNumber}</p>}
-              {selectedPi && <p style={{ fontWeight: 600, color: 'var(--primary)', margin: '4px 0 0 0' }}>Ref PI: {selectedPi.pi_number}</p>}
+              {distinctItemPiNumbers.length > 0 && (
+                <p style={{ fontWeight: 600, color: 'var(--primary)', margin: '4px 0 0 0' }}>
+                  Ref PI: {distinctItemPiNumbers.join(', ')}
+                </p>
+              )}
             </div>
           </div>
           <div style={{ marginBottom: 16 }}>
@@ -692,7 +702,12 @@ export default function ChallanPage() {
               </select>
             </div>
 
-            {selectedPi && (
+            {distinctItemPiNumbers.length > 1 && (
+            <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.28)', fontSize: 12, color: 'var(--text)' }}>
+              <strong>Multi-PI Challan:</strong> Items on this challan span <strong>{distinctItemPiNumbers.length} PIs</strong> ({distinctItemPiNumbers.join(', ')}). Each item will reconcile strictly against its own PI &amp; Bill.
+            </div>
+          )}
+          {selectedPi && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
                 <button
                   type="button"
@@ -705,6 +720,11 @@ export default function ChallanPage() {
               </div>
             )}
           </div>
+          {distinctItemPiNumbers.length > 1 && (
+            <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.28)', fontSize: 12, color: 'var(--text)' }}>
+              <strong>Multi-PI Challan:</strong> Items on this challan span <strong>{distinctItemPiNumbers.length} PIs</strong> ({distinctItemPiNumbers.join(', ')}). Each item will reconcile strictly against its own PI &amp; Bill.
+            </div>
+          )}
           {selectedPi && (
             <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--border)', fontSize: 12, color: 'var(--text-muted)', display: 'flex', flexWrap: 'wrap', gap: 16 }}>
               <span><strong>Applicant:</strong> {selectedPi.applicant_name}</span>
@@ -801,7 +821,14 @@ export default function ChallanPage() {
                     <tr key={idx}>
                       <td>
                         <div style={{ fontWeight: 600 }}>{item.itemName}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{item.itemCode} | {item.size} {item.color}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {item.itemCode} | {item.size} {item.color}
+                          {item.piNumber && (
+                            <span style={{ marginLeft: 6, padding: '1px 6px', borderRadius: 4, background: 'rgba(99,102,241,0.12)', color: 'var(--primary)', fontWeight: 600, fontSize: 10 }}>
+                              PI: {item.piNumber}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ fontSize: 12 }}>{item.orderNumber || '-'}</td>
                       <td className="text-mono">{item.orderQuantity || '-'}</td>

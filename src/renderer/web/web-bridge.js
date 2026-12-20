@@ -1,11 +1,17 @@
 import { dayStartIso, dayEndIso } from '../utils/dateRange';
 import { getSupabase, isCloudEnabled } from './supabase-client';
 import { fetchMonthlyStockMovementSupabase } from '../../shared/monthly-stock-movement.mjs';
+import { fetchSubcontractReportSupabase } from '../../shared/subcontract-report.mjs';
+import {
+  computePiFulfillment,
+  fetchCandidateChallanItemsForPisCloud,
+} from '../../shared/multi-pi-reconciliation.mjs';
 import { stripColorFromDescription } from '../../shared/pi-item-sync.mjs';
 import { assertNoLeadingOrTrailingSpaces } from '../../shared/order-style-purchase-validation.mjs';
 import {
   isSubcontractItem,
   isSubcontractPi,
+  isSubcontractChallan,
   isSubcontractIssue,
   isSubcontractGatePass,
   encodeSubcontractText,
@@ -964,22 +970,24 @@ export const webBridge = {
         warehouse_code: d.warehouses?.code
       }));
     }),
-    getStockByWarehouse: (warehouseId) => wrap(async () => {
+    getStockByWarehouse: (warehouseId, filters = {}) => wrap(async () => {
       const parsedWarehouseId = parseId(warehouseId);
       if (!parsedWarehouseId) return [];
       const supabase = getSupabase();
       if (!supabase) return [];
       const data = await fetchAll(supabase
         .from('warehouse_stock')
-        .select('*, items(name, item_code, current_stock, unit)')
+        .select('*, items(name, item_code, notes, current_stock, unit)')
         .eq('warehouse_id', parsedWarehouseId));
-      return data.map(d => ({
-        ...d,
-        item_name: d.items?.name,
-        item_code: d.items?.item_code,
-        global_stock: d.items?.current_stock,
-        unit: d.items?.unit
-      }));
+      return (data || [])
+        .filter(d => matchesScope(isSubcontractItem(d.items), filters))
+        .map(d => ({
+          ...d,
+          item_name: d.items?.name,
+          item_code: d.items?.item_code,
+          global_stock: d.items?.current_stock,
+          unit: d.items?.unit
+        }));
     }),
     transferStock: (data) => wrap(async () => {
       const { fromWarehouseId, toWarehouseId, itemId, quantity, notes } = data;
@@ -1067,6 +1075,8 @@ export const webBridge = {
   // Reports
   reports: {
     stockReport: (filters) => wrap(() => inventoryApi.items.getAll(filters)),
+    challanHistory: (filters = {}) => wrap(() => challansApi.getDetailedHistory(filters)),
+    detailedChallanHistory: (filters = {}) => wrap(() => challansApi.getDetailedHistory(filters)),
     movementReport: (filters = {}) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return [];
@@ -1080,7 +1090,7 @@ export const webBridge = {
       if (filters.purchaseNo) itemsQuery = itemsQuery.eq('purchase_no', filters.purchaseNo);
       if (filters.buyerName) itemsQuery = itemsQuery.eq('buyer_name', filters.buyerName);
 
-      const items = await fetchAll(itemsQuery);
+      const items = (await fetchAll(itemsQuery)).filter(i => matchesScope(isSubcontractItem(i), filters));
 
       let txQuery = supabase.from('stock_transactions').select('item_id, type, quantity');
       if (filters.dateFrom) txQuery = txQuery.gte('created_at', dayStartIso(filters.dateFrom));
@@ -1105,6 +1115,11 @@ export const webBridge = {
       if (!supabase) return [];
       return await fetchMonthlyStockMovementSupabase(supabase, filters, fetchAll);
     }),
+    subcontractReport: (filters = {}) => wrap(async () => {
+      const supabase = getSupabase();
+      if (!supabase) return { rows: [], pis: [], clients: [], summary: {} };
+      return await fetchSubcontractReportSupabase(supabase, filters, fetchAll);
+    }),
     lowStockReport: (filters = {}) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return [];
@@ -1121,7 +1136,8 @@ export const webBridge = {
       if (filters.purchaseNo) query = query.eq('purchase_no', filters.purchaseNo);
 
       const data = await fetchAll(query);
-      return data
+      return (data || [])
+        .filter(i => matchesScope(isSubcontractItem(i), filters))
         .filter(i => i.current_stock <= i.min_stock_level && i.min_stock_level > 0)
         .map(i => ({ ...i, category_name: i.categories?.name }))
         .sort((a, b) => (a.current_stock - a.min_stock_level) - (b.current_stock - b.min_stock_level));
@@ -1141,16 +1157,18 @@ export const webBridge = {
 
   // Dashboard
   dashboard: {
-    getStats: () => wrap(async () => {
+    getStats: (filters = {}) => wrap(async () => {
       const supabase = getSupabase();
-      const items = await fetchAll(supabase.from('items').select('current_stock, unit_price, currency, conversion_rate').eq('is_active', true));
+      const rawItems = await fetchAll(supabase.from('items').select('item_code, notes, current_stock, min_stock_level, unit_price, currency, conversion_rate').eq('is_active', true));
+      const items = (rawItems || []).filter(i => matchesScope(isSubcontractItem(i), filters));
       let totalBDT = 0;
       let totalUSD = 0;
       let tiersCalculated = false;
       try {
-        const { data: tiers } = await supabase.from('item_price_tiers').select('quantity, unit_price, currency, conversion_rate').gt('quantity', 0);
-        if (tiers && tiers.length > 0) {
-          tiers.forEach(t => {
+        const { data: tiers } = await supabase.from('item_price_tiers').select('quantity, unit_price, currency, conversion_rate, items(item_code, notes, is_active)').gt('quantity', 0);
+        const scopedTiers = (tiers || []).filter(t => t.items?.is_active !== false && matchesScope(isSubcontractItem(t.items), filters));
+        if (scopedTiers.length > 0) {
+          scopedTiers.forEach(t => {
             const qty = Number(t.quantity) || 0;
             const price = Number(t.unit_price) || 0;
             const val = qty * price;
@@ -1166,7 +1184,7 @@ export const webBridge = {
       } catch (e) { }
 
       if (!tiersCalculated) {
-        items?.forEach(i => {
+        items.forEach(i => {
           const stock = Number(i.current_stock) || 0;
           const price = Number(i.unit_price) || 0;
           const val = stock * price;
@@ -1179,10 +1197,10 @@ export const webBridge = {
         });
       }
       const stats = {
-        totalItems: items?.length || 0,
-        totalStock: items?.reduce((s, i) => s + (i.current_stock || 0), 0) || 0,
+        totalItems: items.length,
+        totalStock: items.reduce((s, i) => s + (i.current_stock || 0), 0),
         totalValue: { BDT: totalBDT, USD: totalUSD },
-        lowStockCount: 0
+        lowStockCount: items.filter(i => (i.current_stock || 0) <= (i.min_stock_level || 0) && (i.min_stock_level || 0) > 0).length
       };
       return stats;
     })
@@ -1302,12 +1320,12 @@ export const webBridge = {
 
   // Production (Web)
   production: {
-    getAll: (filters) => wrap(async () => {
+    getAll: (filters = {}) => wrap(async () => {
       const supabase = getSupabase();
       if (!supabase) return [];
       const data = await fetchAll(supabase.from('factory_production').select(`
         *,
-        issues (issue_id, recipient_name, issue_date)
+        issues (issue_id, recipient_name, issue_date, remarks)
       `).order('created_at', { ascending: false }));
 
       // Extract distinct target product item IDs
@@ -1320,7 +1338,7 @@ export const webBridge = {
           const chunk = productItemIds.slice(i, i + chunkSize);
           const { data: itemsChunk, error: iErr } = await supabase
             .from('items')
-            .select('id, item_code, name, style_name, purchase_no, order_number, size, color, buyer_name, unit')
+            .select('id, item_code, name, notes, style_name, purchase_no, order_number, size, color, buyer_name, unit')
             .in('id', chunk);
           if (iErr) throw iErr;
           (itemsChunk || []).forEach(it => {
@@ -1329,10 +1347,13 @@ export const webBridge = {
         }
       }
 
-      return data.map(r => {
+      return (data || []).map(r => {
         const prodItem = itemsMap[r.product_item_id];
+        const isSub = isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks }) || isSubcontractItem(prodItem);
         return {
           ...r,
+          is_subcontract: isSub,
+          isSubcontract: isSub,
           issue_id: r.issues?.issue_id,
           recipient_name: r.issues?.recipient_name,
           issue_date: r.issues?.issue_date,
@@ -1346,7 +1367,7 @@ export const webBridge = {
           buyer_name: prodItem?.buyer_name || '',
           unit: prodItem?.unit || 'pcs'
         };
-      });
+      }).filter(r => matchesScope(r.is_subcontract, filters));
     }),
     create: (data) => wrap(async () => {
       const supabase = getSupabase();
@@ -1557,6 +1578,14 @@ export const webBridge = {
 
       const { data, error } = await query;
       if (error) throw error;
+
+      const allPiLines = (data || []).flatMap(p => p.proforma_invoice_items || []);
+      let challanItemsData = [];
+      if (allPiLines.length > 0) {
+        try {
+          challanItemsData = await fetchCandidateChallanItemsForPisCloud(supabase, allPiLines);
+        } catch (e) {}
+      }
       return data.map(r => ({
         ...r,
         created_by_name: r.users?.full_name,
@@ -2036,115 +2065,6 @@ export const webBridge = {
     exportExcel: () => wrap(async () => { throw new Error('Excel export is available in the Desktop app'); }),
   },
 
-  production: {
-    getAll: (filters = {}) => wrap(async () => {
-      const supabase = getSupabase();
-      if (!supabase) return [];
-      const { data, error } = await supabase.from('factory_production').select(`
-        *,
-        issues (issue_id, recipient_name, issue_date, remarks)
-      `).order('created_at', { ascending: false });
-      if (error) throw error;
-      const pids = [...new Set((data || []).map(r => r.product_item_id).filter(Boolean))];
-      const itemsMap = {};
-      if (pids.length > 0) {
-        const { data: pItems } = await supabase.from('items').select('id, item_code, name, style_name, purchase_no, order_number, size, color, buyer_name, unit').in('id', pids);
-        (pItems || []).forEach(it => { itemsMap[it.id] = it; });
-      }
-      return (data || []).map(r => {
-        const prodItem = itemsMap[r.product_item_id];
-        const isSub = isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks });
-        return {
-          ...r,
-          is_subcontract: isSub,
-          isSubcontract: isSub,
-          issue_id: r.issues?.issue_id,
-          recipient_name: r.issues?.recipient_name,
-          issue_date: r.issues?.issue_date,
-          product_code: prodItem?.item_code || '',
-          product_name: r.product_name || prodItem?.name || '',
-          style_name: prodItem?.style_name || '',
-          purchase_no: prodItem?.purchase_no || '',
-          order_number: prodItem?.order_number || '',
-          size: prodItem?.size || '',
-          color: prodItem?.color || '',
-          buyer_name: prodItem?.buyer_name || '',
-          unit: prodItem?.unit || 'pcs',
-        };
-      }).filter(r => matchesScope(r.is_subcontract, filters));
-    }),
-    createBatch: (payload) => wrap(async () => {
-      const supabase = getSupabase();
-      if (!supabase) throw new Error('Supabase not configured');
-      const user = getWebUser();
-      const { issueId, producedProducts = [], items = [], remarks } = payload;
-      const consumedStr = JSON.stringify(items);
-      let firstId = null;
-      for (let i = 0; i < producedProducts.length; i++) {
-        const p = producedProducts[i];
-        const { data: prod, error: pErr } = await supabase.from('factory_production').insert([{
-          issue_id: issueId,
-          product_item_id: p.productItemId,
-          product_name: p.productName,
-          production_quantity: Number(p.productionQuantity || 0),
-          wastage_quantity: Number(p.wastageQuantity || 0),
-          balance_quantity: Number(p.productionQuantity || 0),
-          consumed_items: i === 0 ? consumedStr : '[]',
-        }]).select().single();
-        if (pErr) throw pErr;
-        if (i === 0) firstId = prod.id;
-        if (Number(p.productionQuantity) > 0) {
-          const { data: itRow } = await supabase.from('items').select('current_stock').eq('id', p.productItemId).single();
-          const before = Number(itRow?.current_stock) || 0;
-          const after = before + Number(p.productionQuantity);
-          await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', p.productItemId);
-          await supabase.from('stock_transactions').insert([{
-            item_id: p.productItemId,
-            type: 'IN',
-            quantity: Number(p.productionQuantity),
-            stock_before: before,
-            stock_after: after,
-            reference: `Production: PRD-${prod.id}`,
-            notes: remarks || `Produced from Issue #${issueId}`,
-            created_by: user?.id || null,
-          }]);
-        }
-      }
-      for (const item of items) {
-        const { data: ii } = await supabase.from('issue_items').select('item_id, consumed_quantity, returned_quantity, damage_quantity').eq('id', item.issueItemId).single();
-        if (!ii) continue;
-        await supabase.from('issue_items').update({
-          consumed_quantity: Number(ii.consumed_quantity || 0) + Number(item.consumedQty || 0),
-          damage_quantity: Number(ii.damage_quantity || 0) + Number(item.wastageQty || 0),
-          returned_quantity: Number(ii.returned_quantity || 0) + Number(item.returnQty || 0),
-        }).eq('id', item.issueItemId);
-        const retQty = Number(item.returnQty || 0);
-        if (retQty > 0) {
-          const { data: rawIt } = await supabase.from('items').select('current_stock').eq('id', ii.item_id).single();
-          const before = Number(rawIt?.current_stock) || 0;
-          const after = before + retQty;
-          await supabase.from('items').update({ current_stock: after, updated_at: new Date().toISOString() }).eq('id', ii.item_id);
-          await supabase.from('stock_transactions').insert([{
-            item_id: ii.item_id,
-            type: 'IN',
-            quantity: retQty,
-            stock_before: before,
-            stock_after: after,
-            reference: `Production Return: PRD-${firstId}`,
-            notes: 'Returned raw material from Factory Production',
-            created_by: user?.id || null,
-          }]);
-        }
-      }
-      return firstId;
-    }),
-    delete: (id) => wrap(async () => {
-      const { error } = await getSupabase().from('factory_production').delete().eq('id', id);
-      if (error) throw error;
-      return true;
-    }),
-  },
-
   returns: desktopOnly('Returns'),
 
   gatePass: {
@@ -2228,6 +2148,14 @@ export const webBridge = {
       if (filters?.type) query = query.eq('type', filters.type);
       const { data, error } = await query;
       if (error) throw error;
+
+      const allPiLines = (data || []).flatMap(p => p.proforma_invoice_items || []);
+      let challanItemsData = [];
+      if (allPiLines.length > 0) {
+        try {
+          challanItemsData = await fetchCandidateChallanItemsForPisCloud(supabase, allPiLines);
+        } catch (e) {}
+      }
       return data || [];
     }),
     create: ({ name, type, contactInfo, address }) => wrap(async () => {
@@ -2580,6 +2508,14 @@ export const webBridge = {
       const { data, error } = await query;
       if (error) throw error;
 
+      const allPiLines = (data || []).flatMap(p => p.proforma_invoice_items || []);
+      let challanItemsData = [];
+      if (allPiLines.length > 0) {
+        try {
+          challanItemsData = await fetchCandidateChallanItemsForPisCloud(supabase, allPiLines);
+        } catch (e) {}
+      }
+
       const normalizePiItem = (it, idx) => {
         const slNo = it.sl_no !== undefined ? it.sl_no : (it.slNo !== undefined ? it.slNo : idx + 1);
         const desc = stripColorFromDescription(it.item_description || it.itemDescription || it.item_name || it.name || '');
@@ -2625,9 +2561,10 @@ export const webBridge = {
           const itPurch = items.find(it => it.purchaseNo || it.purchase_no);
           if (itPurch) piPurchase = itPurch.purchaseNo || itPurch.purchase_no;
         }
-        const totalOrdered = Number(pi.total_quantity) || items.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
+        const recon = computePiFulfillment(pi, items, challanItemsData);
         return {
           ...pi,
+          _multiPiReconciled: true,
           _raw_notes: rawNotes,
           is_subcontract: isSub,
           isSubcontract: isSub,
@@ -2637,10 +2574,12 @@ export const webBridge = {
           purchase_no: piPurchase,
           items,
           item_count: items.length,
-          total_quantity: totalOrdered,
-          fulfillment_pct: pi.bill_number ? 100 : (pi.fulfillment_pct || 0),
-          is_100_percent_received: pi.bill_number ? true : (pi.is_100_percent_received || false),
-          can_transfer_to_bill: pi.status !== 'BILLED' && (pi.is_100_percent_received || false)
+          total_quantity: recon.totalOrdered,
+          dispatched_quantity: recon.totalDispatched,
+          received_quantity: recon.totalReceived,
+          fulfillment_pct: recon.overallFulfillmentPct,
+          is_100_percent_received: recon.is100PercentReceived,
+          can_transfer_to_bill: recon.canTransferToBill
         };
       }).filter(pi => matchesScope(pi.is_subcontract, filters));
 
@@ -2672,6 +2611,11 @@ export const webBridge = {
       `).eq('id', id).maybeSingle();
       if (error) throw error;
       if (!data) return null;
+      const rawNotes = data.notes;
+      data._raw_notes = rawNotes;
+      data.is_subcontract = isSubcontractPi({ ...data, _raw_notes: rawNotes });
+      data.isSubcontract = data.is_subcontract;
+      data.notes = stripSubcontractTags(rawNotes);
       data.created_by_name = data.users?.full_name;
       data.items = (data.proforma_invoice_items || []).sort((a, b) => a.sl_no - b.sl_no).map((it, idx) => {
         const slNo = it.sl_no !== undefined ? it.sl_no : (it.slNo !== undefined ? it.slNo : idx + 1);
@@ -2704,6 +2648,11 @@ export const webBridge = {
       `).eq('pi_number', piNumber).maybeSingle();
       if (error) throw error;
       if (!data) return null;
+      const rawNotes = data.notes;
+      data._raw_notes = rawNotes;
+      data.is_subcontract = isSubcontractPi({ ...data, _raw_notes: rawNotes });
+      data.isSubcontract = data.is_subcontract;
+      data.notes = stripSubcontractTags(rawNotes);
       data.items = (data.proforma_invoice_items || []).sort((a, b) => a.sl_no - b.sl_no).map((it, idx) => {
         const slNo = it.sl_no !== undefined ? it.sl_no : (it.slNo !== undefined ? it.slNo : idx + 1);
         const desc = stripColorFromDescription(it.item_description || it.itemDescription || it.item_name || it.name || '');
@@ -2922,7 +2871,7 @@ export const webBridge = {
       if (targetInput.grossWeight !== undefined) updateData.gross_weight = targetInput.grossWeight;
       if (targetInput.termsConditions !== undefined) updateData.terms_conditions = targetInput.termsConditions;
       if (targetInput.status !== undefined) updateData.status = targetInput.status;
-      if (targetInput.notes !== undefined) updateData.notes = targetInput.notes;
+      if (targetInput.notes !== undefined) updateData.notes = encodeSubcontractText(targetInput.notes, Boolean(old.is_subcontract));
       if (targetInput.challanNumbers !== undefined) updateData.challan_numbers = targetInput.challanNumbers;
       if (targetInput.totalAmount !== undefined) updateData.total_amount = Number(targetInput.totalAmount);
       if (targetInput.totalQuantity !== undefined) updateData.total_quantity = Number(targetInput.totalQuantity);
@@ -3221,59 +3170,32 @@ export const webBridge = {
       const { data: pi, error: pErr } = await supabase.from('proforma_invoices').select('*, items:proforma_invoice_items(*)').eq('id', id).single();
       if (pErr) throw pErr;
 
-      const { data: challans } = await supabase.from('challans').select('*').eq('pi_id', id).eq('status', 'ACTIVE');
-      const piItems = pi.items || [];
-      let totalOrdered = 0;
-      let totalDispatched = 0;
-      let totalReceived = 0;
-
-      const chIds = (challans || []).map(c => c.id);
-      let chItems = [];
-      if (chIds.length > 0) {
-        const { data: ciData } = await supabase.from('challan_items').select('*').in('challan_id', chIds);
-        chItems = ciData || [];
+      const piItems = (pi.items || []).sort((a, b) => (a.sl_no || 0) - (b.sl_no || 0));
+      const chItemRowsAll = await fetchCandidateChallanItemsForPisCloud(supabase, piItems);
+      const challanById = new Map();
+      for (const ci of chItemRowsAll) {
+        if (ci.challans && ci.challans.id) {
+          challanById.set(Number(ci.challans.id), ci.challans);
+        }
       }
 
-      const reconciledItems = piItems.map(item => {
-        const orderQty = Number(item.quantity) || 0;
-        totalOrdered += orderQty;
-        let dispatched = 0;
-        let received = 0;
-        chItems.filter(ci => ci.item_id === item.item_id || ci.pi_item_id === item.id).forEach(row => {
-          dispatched += Number(row.quantity) || 0;
-          received += Number(row.received_quantity) || 0;
-        });
-        totalDispatched += dispatched;
-        totalReceived += received;
-        const shortage = Math.max(0, dispatched - received);
-        const remainingToReceive = Math.max(0, orderQty - received);
-        const pct = orderQty > 0 ? Math.min(100, Math.round((received / orderQty) * 100)) : 100;
-        return {
-          ...item,
-          orderQuantity: orderQty,
-          dispatchedQuantity: dispatched,
-          receivedQuantity: received,
-          shortageQuantity: shortage,
-          remainingToReceive,
-          fulfillmentPct: pct,
-          isFullyReceived: received >= orderQty && orderQty > 0
-        };
-      });
-
-      const allItemsFull = reconciledItems.every(i => i.isFullyReceived);
-      const is100PercentReceived = totalOrdered > 0 && (allItemsFull || totalReceived >= totalOrdered);
-      const overallPct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : 100;
+      const recon = computePiFulfillment(pi, piItems, chItemRowsAll);
+      const challans = recon.matchedChallanIds
+        .map(cid => challanById.get(Number(cid)))
+        .filter(Boolean)
+        .sort((a, b) => new Date(b.challan_date || 0) - new Date(a.challan_date || 0));
 
       return {
+        _multiPiReconciled: true,
         pi,
-        items: reconciledItems,
-        challans: challans || [],
-        totalOrdered,
-        totalDispatched,
-        totalReceived,
-        overallFulfillmentPct: overallPct,
-        is100PercentReceived,
-        canTransferToBill: is100PercentReceived && pi.status !== 'BILLED'
+        items: recon.items,
+        challans,
+        totalOrdered: recon.totalOrdered,
+        totalDispatched: recon.totalDispatched,
+        totalReceived: recon.totalReceived,
+        overallFulfillmentPct: recon.overallFulfillmentPct,
+        is100PercentReceived: recon.is100PercentReceived,
+        canTransferToBill: recon.canTransferToBill
       };
     }),
 
@@ -3293,7 +3215,7 @@ export const webBridge = {
 
       let billNumber = (customBillNumber && customBillNumber.trim()) ? customBillNumber.trim() : null;
       if (!billNumber) {
-        const nextBillNumber = await webBridge.finance.getNextBillNumber(pi.applicant_name);
+        const nextBillNumber = await webBridge.finance.getNextBillNumber(pi.applicant_name, { subcontract: isSubcontractPi(pi) });
         billNumber = nextBillNumber.data || nextBillNumber;
       }
       const billDate = customBillDate || new Date().toISOString();

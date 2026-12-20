@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Package, Boxes, AlertTriangle, FileText, TrendingDown, CircleDollarSign, RotateCcw, Clock, ShieldAlert, Activity, CalendarDays, RefreshCw, Truck } from 'lucide-react';
+import { Package, Boxes, AlertTriangle, FileText, TrendingDown, CircleDollarSign, RotateCcw, Clock, ShieldAlert, Activity, RefreshCw, Truck } from 'lucide-react';
 import useStore from '../store/useStore';
 import { getVisibleNavItems } from '../utils/moduleNavigation';
 
@@ -73,8 +73,7 @@ export default function DashboardPage() {
     <div className="dashboard-page" aria-busy={loading}>
       <section className="welcome-card">
         <div className="welcome-copy">
-          <span className="welcome-kicker"><CalendarDays size={14} />{now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</span>
-          <h1>{greeting(now)}{firstName ? `, ${firstName}` : ''}<span className="welcome-period">.</span></h1>
+          <h1>{greeting(now)}{firstName ? `, ${firstName}` : ''}</h1>
           <p>Here’s what’s moving through the store today: stock, deliveries and anything that needs a decision.</p>
         </div>
         {quickActions.length > 0 && (

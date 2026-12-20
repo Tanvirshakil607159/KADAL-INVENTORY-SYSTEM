@@ -4,7 +4,8 @@ import App from './App';
 import ErrorBoundary from './components/common/ErrorBoundary';
 import './styles/index.css';
 import './styles/themes.css';
-import './styles/mobbin.css';
+import './styles/liquid-glass.css';
+import WindowControls from './components/layout/WindowControls';
 import { webBridge } from './web/web-bridge';
 import useStore from './store/useStore';
 import { THEME_STORAGE_KEY, readTheme } from './theme';
@@ -18,6 +19,9 @@ window.addEventListener('storage', (event) => {
     useStore.getState().setMotionEnabled(readMotion(), false);
   }
 });
+
+// The desktop app draws its own macOS-style title bar; the browser build keeps the browser's.
+if (window.kadal?.window) document.documentElement.classList.add('is-desktop');
 
 // Inject web bridge if running in browser
 if (!window.kadal) {
@@ -50,6 +54,7 @@ async function init() {
 
   ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
+      <WindowControls />
       <ErrorBoundary>
         <App />
       </ErrorBoundary>

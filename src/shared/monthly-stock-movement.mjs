@@ -3,6 +3,7 @@
  * Reconstructs Opening Stock, Total In Qty, Total Issue Qty, Current Stock Qty (as of month end),
  * and Last Purchase Date (last Stock In date on or before month end).
  */
+import { isSubcontractItem, matchesScope } from './subcontract-utils.mjs';
 
 function toDate(day, endOfDay) {
   if (!day) return null;
@@ -182,7 +183,7 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
 
   let itemsQuery = supabase
     .from('items')
-    .select('id, item_code, name, size, color, unit, current_stock, buyer_name, style_name, order_number, purchase_no, category_id, supplier_id, categories(name), suppliers(name)')
+    .select('id, item_code, name, notes, size, color, unit, current_stock, buyer_name, style_name, order_number, purchase_no, category_id, supplier_id, categories(name), suppliers(name)')
     .eq('is_active', true)
     .order('name')
     .order('id');
@@ -197,7 +198,7 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
   if (filters.buyerName) itemsQuery = itemsQuery.eq('buyer_name', filters.buyerName);
   if (filters.categoryId) itemsQuery = itemsQuery.eq('category_id', filters.categoryId);
 
-  const [items, monthTxs, afterEndTxs] = await Promise.all([
+  const [rawItems, monthTxs, afterEndTxs] = await Promise.all([
     fetchAllFn(itemsQuery),
     fetchAllFn(
       supabase
@@ -215,6 +216,8 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
         .order('id', { ascending: true })
     ),
   ]);
+
+  const items = (rawItems || []).filter((i) => matchesScope(isSubcontractItem(i), filters));
 
   // Preliminary pass to find items needing pre-month Last Purchase (Stock In) date lookup
   const initialRows = aggregateMonthlyMovementRows(items, monthTxs, afterEndTxs);

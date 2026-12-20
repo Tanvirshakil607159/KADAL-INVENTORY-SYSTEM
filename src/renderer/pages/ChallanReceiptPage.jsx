@@ -6,6 +6,8 @@ import {
   Calendar, Building, User, Info, ArrowRight, ShieldCheck, Hash,
   Move, RotateCcw
 } from 'lucide-react';
+import { ensureRendererSupabase } from '../web/supabase-client';
+import { enrichChallansWithMultiPiCloud } from '../../shared/multi-pi-reconciliation.mjs';
 
 const DEFAULT_SLIP_COL_WIDTHS = {
   item: 260,
@@ -111,9 +113,15 @@ export default function ChallanReceiptPage() {
       if (search.trim()) filters.search = search.trim();
 
       const res = await window.kadal.challans.getAll(filters);
-      const data = res?.success ? res.data : (Array.isArray(res) ? res : []);
-      // STRICT FILTER: Remove all challans which are not linked with a PI
-      const piLinkedOnly = (data || []).filter(c => c.pi_id != null);
+      let data = res?.success ? res.data : (Array.isArray(res) ? res : []);
+      if (data.length > 0 && !Array.isArray(data[0]?.pi_numbers)) {
+        try {
+          const sb = await ensureRendererSupabase();
+          if (sb) await enrichChallansWithMultiPiCloud(sb, data);
+        } catch (e) {}
+      }
+      // STRICT FILTER: Keep challans linked to one or more PIs (header pi_id or item-level pi_ids)
+      const piLinkedOnly = (data || []).filter(c => c.pi_id != null || (Array.isArray(c.pi_ids) && c.pi_ids.length > 0));
       setChallans(piLinkedOnly);
     } catch (e) {
       console.error('Failed to load challans for receipt:', e);
@@ -130,7 +138,7 @@ export default function ChallanReceiptPage() {
   // Filtered by status tab (Strictly PI-linked only)
   const filteredChallans = useMemo(() => {
     return challans.filter(c => {
-      if (!c.pi_id) return false;
+      if (c.pi_id == null && !(Array.isArray(c.pi_ids) && c.pi_ids.length > 0)) return false;
       const recStatus = (c.received_status || 'PENDING').toUpperCase();
       if (statusTab === 'PENDING') return recStatus === 'PENDING';
       if (statusTab === 'RECEIVED') return recStatus === 'RECEIVED';
@@ -146,7 +154,7 @@ export default function ChallanReceiptPage() {
     let partialCount = 0;
     let totalDispatched = 0;
 
-    challans.filter(c => c.pi_id != null).forEach(c => {
+    challans.filter(c => c.pi_id != null || (Array.isArray(c.pi_ids) && c.pi_ids.length > 0)).forEach(c => {
       totalDispatched++;
       const st = (c.received_status || 'PENDING').toUpperCase();
       if (st === 'RECEIVED') receivedCount++;
@@ -162,16 +170,22 @@ export default function ChallanReceiptPage() {
     try {
       const res = await window.kadal.challans.getById(challan.id);
       const full = res?.success ? res.data : challan;
+      if (full && !Array.isArray(full.pi_numbers)) {
+        try {
+          const sb = await ensureRendererSupabase();
+          if (sb) await enrichChallansWithMultiPiCloud(sb, full);
+        } catch (e) {}
+      }
       setSelectedChallan(full);
       setReceiverName(user?.fullName || user?.username || 'Receiving Officer');
       setReceivingDate(new Date().toISOString().split('T')[0]);
       setReceiptNotes('');
 
-      // Populate items with default received qty = quantity
+      // Populate items with default received qty = quantity when pending, or saved received_quantity otherwise
+      const isPendingChallan = (full.received_status || 'PENDING').toUpperCase() === 'PENDING';
       const items = (full.items || []).map(it => {
-        const defaultQty = it.received_quantity !== null && it.received_quantity !== undefined
-          ? Number(it.received_quantity) 
-          : Number(it.quantity || 0);
+        const hasSavedRecv = !isPendingChallan && it.received_quantity !== null && it.received_quantity !== undefined;
+        const defaultQty = hasSavedRecv ? Number(it.received_quantity) : Number(it.quantity || 0);
         return {
           id: it.id,
           itemName: it.item_name || it.name,
@@ -184,7 +198,8 @@ export default function ChallanReceiptPage() {
           quantity: Number(it.quantity || 0),
           receivedQuantity: defaultQty,
           rejectionQuantity: Math.max(0, Number(it.quantity || 0) - defaultQty),
-          notes: it.notes || ''
+          notes: it.notes || '',
+          itemPiNumber: it.item_pi_number || null,
         };
       });
       setReceivingItems(items);
@@ -252,7 +267,14 @@ export default function ChallanReceiptPage() {
   const handleViewSlip = async (challan) => {
     try {
       const res = await window.kadal.challans.getById(challan.id);
-      setViewingSlipChallan(res?.success ? res.data : challan);
+      const full = res?.success ? res.data : challan;
+      if (full && !Array.isArray(full.pi_numbers)) {
+        try {
+          const sb = await ensureRendererSupabase();
+          if (sb) await enrichChallansWithMultiPiCloud(sb, full);
+        } catch (e) {}
+      }
+      setViewingSlipChallan(full);
     } catch (e) {
       setViewingSlipChallan(challan);
     }
@@ -355,7 +377,7 @@ export default function ChallanReceiptPage() {
                   fontSize: 13,
                   fontWeight: statusTab === tab.id ? 600 : 500,
                   cursor: 'pointer',
-                  background: statusTab === tab.id ? 'var(--primary)' : 'transparent',
+                  background: statusTab === tab.id ? 'var(--select)' : 'transparent',
                   color: statusTab === tab.id ? '#ffffff' : 'var(--text)',
                   transition: 'all 0.15s ease'
                 }}
@@ -442,12 +464,19 @@ export default function ChallanReceiptPage() {
                       )}
                     </td>
                     <td style={{ padding: '12px 16px' }}>
-                      <span style={{ 
-                        padding: '3px 8px', borderRadius: 4, background: 'rgba(99,102,241,0.1)', 
-                        color: '#6366f1', fontWeight: 700, fontSize: 11 
-                      }}>
-                        {ch.pi_number || `PI #${ch.pi_id}`}
-                      </span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {(Array.isArray(ch.pi_numbers) && ch.pi_numbers.length > 0
+                          ? ch.pi_numbers
+                          : [ch.pi_number || `PI #${ch.pi_id}`]
+                        ).map((pNo, pIdx) => (
+                          <span key={pIdx} style={{ 
+                            padding: '3px 8px', borderRadius: 4, background: 'rgba(99,102,241,0.1)', 
+                            color: 'var(--primary)', fontWeight: 700, fontSize: 11, whiteSpace: 'nowrap'
+                          }}>
+                            {pNo}
+                          </span>
+                        ))}
+                      </div>
                     </td>
                     <td style={{ padding: '12px 16px', textAlign: 'right', fontWeight: 500 }}>
                       {ch.item_count || 1}
@@ -462,7 +491,7 @@ export default function ChallanReceiptPage() {
                       {isPending && (
                         <span style={{ 
                           display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', 
-                          borderRadius: 12, background: 'rgba(245,158,11,0.12)', color: '#d97706', fontSize: 11, fontWeight: 600 
+                          borderRadius: 12, background: 'rgba(245,158,11,0.12)', color: 'var(--warning)', fontSize: 11, fontWeight: 600 
                         }}>
                           <Clock size={12} /> Pending Receipt
                         </span>
@@ -470,7 +499,7 @@ export default function ChallanReceiptPage() {
                       {isReceived && (
                         <span style={{ 
                           display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', 
-                          borderRadius: 12, background: 'rgba(16,185,129,0.12)', color: '#059669', fontSize: 11, fontWeight: 600 
+                          borderRadius: 12, background: 'rgba(16,185,129,0.12)', color: 'var(--success)', fontSize: 11, fontWeight: 600 
                         }}>
                           <CheckCircle size={12} /> Received
                         </span>
@@ -478,7 +507,7 @@ export default function ChallanReceiptPage() {
                       {isPartial && (
                         <span style={{ 
                           display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', 
-                          borderRadius: 12, background: 'rgba(239,68,68,0.12)', color: '#dc2626', fontSize: 11, fontWeight: 600 
+                          borderRadius: 12, background: 'rgba(239,68,68,0.12)', color: 'var(--danger)', fontSize: 11, fontWeight: 600 
                         }}>
                           <AlertTriangle size={12} /> Shortage
                         </span>
@@ -486,16 +515,14 @@ export default function ChallanReceiptPage() {
                     </td>
                     <td style={{ padding: '12px 16px', textAlign: 'right' }}>
                       <div style={{ display: 'inline-flex', gap: 6 }}>
-                        {!isReceived && (
-                          <button
-                            className={`btn ${isPending || isPartial ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                            onClick={() => handleOpenReceive(ch)}
-                            title={isPending ? "Confirm and receive goods" : "Re-inspect / Update received quantities"}
-                          >
-                            <PackageCheck size={14} style={{ marginRight: 4 }} />
-                            {isPending ? 'Receive Goods' : 'Update Qty'}
-                          </button>
-                        )}
+                        <button
+                          className={`btn ${isPending || isPartial ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                          onClick={() => handleOpenReceive(ch)}
+                          title={isPending ? "Confirm and receive goods" : "Re-inspect / Update received quantities"}
+                        >
+                          <PackageCheck size={14} style={{ marginRight: 4 }} />
+                          {isPending ? 'Receive Goods' : 'Update Qty'}
+                        </button>
                         <button
                           className="btn btn-ghost btn-sm btn-icon"
                           onClick={() => handleViewSlip(ch)}
@@ -532,7 +559,7 @@ export default function ChallanReceiptPage() {
                 </h2>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
                   Dispatched Date: {new Date(selectedChallan.challan_date).toLocaleDateString('en-GB')} | To: {selectedChallan.receiver_name}
-                  {selectedChallan.pi_number && ` | Linked to PI: ${selectedChallan.pi_number}`}
+                  {(selectedChallan.pi_numbers_label || selectedChallan.pi_number) && ` | Linked PI(s): ${selectedChallan.pi_numbers_label || selectedChallan.pi_number}`}
                 </div>
               </div>
               <button className="btn btn-ghost btn-icon btn-sm" onClick={() => setSelectedChallan(null)}>
@@ -571,6 +598,11 @@ export default function ChallanReceiptPage() {
                           <div style={{ fontWeight: 600 }}>{item.itemName}</div>
                           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                             {[item.size, item.color].filter(Boolean).join(' / ') || item.itemCode}
+                            {item.itemPiNumber && (
+                              <span style={{ marginLeft: 6, padding: '1px 6px', borderRadius: 4, background: 'rgba(99,102,241,0.12)', color: 'var(--primary)', fontWeight: 600, fontSize: 10 }}>
+                                PI: {item.itemPiNumber}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td style={{ padding: '10px 12px', color: 'var(--text-muted)' }}>
@@ -685,7 +717,9 @@ export default function ChallanReceiptPage() {
               <div><strong>Challan Date:</strong> {new Date(viewingSlipChallan.challan_date).toLocaleDateString('en-GB')}</div>
               <div><strong>Received By:</strong> {viewingSlipChallan.received_by || 'Pending'}</div>
               <div><strong>Received At:</strong> {viewingSlipChallan.received_at ? new Date(viewingSlipChallan.received_at).toLocaleString('en-GB') : '-'}</div>
-              {viewingSlipChallan.pi_number && <div><strong>PI Number:</strong> {viewingSlipChallan.pi_number}</div>}
+              {(viewingSlipChallan.pi_numbers_label || viewingSlipChallan.pi_number) && (
+                <div><strong>PI Number(s):</strong> {viewingSlipChallan.pi_numbers_label || viewingSlipChallan.pi_number}</div>
+              )}
               {viewingSlipChallan.received_notes && <div style={{ gridColumn: '1 / -1' }}><strong>Notes:</strong> {viewingSlipChallan.received_notes}</div>}
             </div>
 
@@ -767,7 +801,12 @@ export default function ChallanReceiptPage() {
                     return (
                       <tr key={i} style={{ borderBottom: '1px solid var(--border)', height: slipRowHeights[rowKey] ? `${slipRowHeights[rowKey]}px` : undefined }}>
                         <td style={{ padding: `${slipPaddingY}px 10px`, position: 'relative', wordBreak: 'break-word' }}>
-                          {it.item_name || it.name}
+                          <div>{it.item_name || it.name}</div>
+                          {it.item_pi_number && (
+                            <div style={{ fontSize: 10, color: 'var(--primary)', fontWeight: 600, marginTop: 2 }}>
+                              PI: {it.item_pi_number}
+                            </div>
+                          )}
                           <div className="table-row-resizer no-print" onMouseDown={(e) => handleSlipRowMouseDown(rowKey, e)} title="Drag row height (↕)" />
                         </td>
                         <td style={{ padding: `${slipPaddingY}px 10px`, textAlign: 'right', position: 'relative' }}>

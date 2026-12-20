@@ -389,7 +389,7 @@ export default function SubcontractInventoryTab({ onDataChanged }) {
           <button className="btn btn-primary btn-sm" onClick={() => openCreateModal('RAW')}>
             <ArrowDownCircle size={15} /> + Receive Client Raw Material
           </button>
-          <button className="btn btn-primary btn-sm" style={{ background: 'var(--success)', borderColor: 'var(--success)' }} onClick={() => openCreateModal('PRODUCT')}>
+          <button className="btn btn-success btn-sm" onClick={() => openCreateModal('PRODUCT')}>
             <Plus size={15} /> + Add Target Product (For PI & Production)
           </button>
         </div>

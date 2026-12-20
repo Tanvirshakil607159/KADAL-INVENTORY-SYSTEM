@@ -481,40 +481,49 @@ const ItemsRepo = {
     return dbPrepare(`UPDATE items SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(id);
   },
 
-  async getCount() {
+  async getCount(filters = {}) {
     if (isCloudEnabled()) {
-      const { count, error } = await getSupabase()
-        .from('items')
-        .select('*', { count: 'exact', head: true })
-        .eq('is_active', true);
-      if (error) throw error;
-      return count;
+      const data = await fetchAll(
+        getSupabase()
+          .from('items')
+          .select('id, item_code, notes')
+          .eq('is_active', true)
+      );
+      return (data || []).filter(i => matchesScope(isSubcontractItem(i), filters)).length;
     }
-    return dbPrepare('SELECT COUNT(*) as count FROM items WHERE is_active = 1').get().count;
+    const rows = dbPrepare('SELECT id, item_code, notes FROM items WHERE is_active = 1').all();
+    return rows.filter(i => matchesScope(isSubcontractItem(i), filters)).length;
   },
 
-  async getTotalStock() {
+  async getTotalStock(filters = {}) {
     if (isCloudEnabled()) {
-      const { data, error } = await getSupabase()
-        .from('items')
-        .select('current_stock')
-        .eq('is_active', true);
-      if (error) throw error;
-      return data.reduce((sum, item) => sum + (item.current_stock || 0), 0);
+      const data = await fetchAll(
+        getSupabase()
+          .from('items')
+          .select('item_code, notes, current_stock')
+          .eq('is_active', true)
+      );
+      return (data || [])
+        .filter(i => matchesScope(isSubcontractItem(i), filters))
+        .reduce((sum, item) => sum + (item.current_stock || 0), 0);
     }
-    return dbPrepare('SELECT COALESCE(SUM(current_stock), 0) as total FROM items WHERE is_active = 1').get().total;
+    const rows = dbPrepare('SELECT item_code, notes, current_stock FROM items WHERE is_active = 1').all();
+    return rows
+      .filter(i => matchesScope(isSubcontractItem(i), filters))
+      .reduce((sum, item) => sum + (item.current_stock || 0), 0);
   },
 
-  async getTotalValue() {
+  async getTotalValue(filters = {}) {
     if (isCloudEnabled()) {
       try {
         const { data: tiers, error: tErr } = await getSupabase()
           .from('item_price_tiers')
-          .select('quantity, unit_price, currency, conversion_rate')
+          .select('quantity, unit_price, currency, conversion_rate, items(item_code, notes, is_active)')
           .gt('quantity', 0);
-        if (!tErr && tiers && tiers.length > 0) {
+        const scopedTiers = (tiers || []).filter(t => t.items?.is_active !== false && matchesScope(isSubcontractItem(t.items), filters));
+        if (!tErr && scopedTiers.length > 0) {
           const res = { BDT: 0, USD: 0 };
-          tiers.forEach(t => {
+          scopedTiers.forEach(t => {
             const qty = Number(t.quantity) || 0;
             const price = Number(t.unit_price) || 0;
             const val = qty * price;
@@ -529,67 +538,82 @@ const ItemsRepo = {
         }
       } catch (e) {}
 
-      const { data, error } = await getSupabase()
-        .from('items')
-        .select('current_stock, unit_price, currency, conversion_rate')
-        .eq('is_active', true);
-      if (error) throw error;
+      const data = await fetchAll(
+        getSupabase()
+          .from('items')
+          .select('item_code, notes, current_stock, unit_price, currency, conversion_rate')
+          .eq('is_active', true)
+      );
       const res = { BDT: 0, USD: 0 };
-      data.forEach(i => {
-        const stock = Number(i.current_stock) || 0;
-        const price = Number(i.unit_price) || 0;
-        const val = stock * price;
-        if (i.currency === 'USD') {
-          res.USD += val;
-          res.BDT += val * (Number(i.conversion_rate) || 1);
-        } else {
-          res.BDT += val;
-        }
-      });
+      (data || [])
+        .filter(i => matchesScope(isSubcontractItem(i), filters))
+        .forEach(i => {
+          const stock = Number(i.current_stock) || 0;
+          const price = Number(i.unit_price) || 0;
+          const val = stock * price;
+          if (i.currency === 'USD') {
+            res.USD += val;
+            res.BDT += val * (Number(i.conversion_rate) || 1);
+          } else {
+            res.BDT += val;
+          }
+        });
       return res;
     }
 
     try {
-      const tierRow = dbPrepare(`
-        SELECT 
-          COALESCE(SUM(CASE WHEN t.currency = 'USD' THEN t.quantity * t.unit_price * COALESCE(t.conversion_rate, 1) ELSE t.quantity * t.unit_price END), 0) as total_bdt,
-          COALESCE(SUM(CASE WHEN t.currency = 'USD' THEN t.quantity * t.unit_price ELSE 0 END), 0) as total_usd
+      const tierRows = dbPrepare(`
+        SELECT t.quantity, t.unit_price, t.currency, t.conversion_rate, i.item_code, i.notes
         FROM item_price_tiers t
         JOIN items i ON t.item_id = i.id
         WHERE i.is_active = 1 AND t.quantity > 0
-      `).get();
-      if (tierRow && (tierRow.total_bdt > 0 || tierRow.total_usd > 0)) {
-        return {
-          BDT: tierRow.total_bdt || 0,
-          USD: tierRow.total_usd || 0
-        };
+      `).all().filter(r => matchesScope(isSubcontractItem({ item_code: r.item_code, notes: r.notes }), filters));
+      if (tierRows.length > 0) {
+        const res = { BDT: 0, USD: 0 };
+        tierRows.forEach(t => {
+          const val = (Number(t.quantity) || 0) * (Number(t.unit_price) || 0);
+          if (t.currency === 'USD') {
+            res.USD += val;
+            res.BDT += val * (Number(t.conversion_rate) || 1);
+          } else {
+            res.BDT += val;
+          }
+        });
+        return res;
       }
     } catch (e) {}
 
-    const row = dbPrepare(`
-      SELECT 
-        COALESCE(SUM(CASE WHEN currency = 'USD' THEN current_stock * unit_price * COALESCE(conversion_rate, 1) ELSE current_stock * unit_price END), 0) as total_bdt,
-        COALESCE(SUM(CASE WHEN currency = 'USD' THEN current_stock * unit_price ELSE 0 END), 0) as total_usd
+    const rows = dbPrepare(`
+      SELECT item_code, notes, current_stock, unit_price, currency, conversion_rate
       FROM items WHERE is_active = 1
-    `).get();
-    return {
-      BDT: row ? (row.total_bdt || 0) : 0,
-      USD: row ? (row.total_usd || 0) : 0
-    };
+    `).all().filter(i => matchesScope(isSubcontractItem(i), filters));
+    const res = { BDT: 0, USD: 0 };
+    rows.forEach(i => {
+      const val = (Number(i.current_stock) || 0) * (Number(i.unit_price) || 0);
+      if (i.currency === 'USD') {
+        res.USD += val;
+        res.BDT += val * (Number(i.conversion_rate) || 1);
+      } else {
+        res.BDT += val;
+      }
+    });
+    return res;
   },
 
-  async getLowStockCount() {
+  async getLowStockCount(filters = {}) {
     if (isCloudEnabled()) {
-      // Note: Supabase doesn't easily support column-to-column comparison in basic queries without RPC or raw SQL
-      // For now, we'll fetch and filter, or use a view if needed.
-      const { data, error } = await getSupabase()
-        .from('items')
-        .select('current_stock, min_stock_level')
-        .eq('is_active', true);
-      if (error) throw error;
-      return data.filter(i => i.current_stock <= i.min_stock_level && i.min_stock_level > 0).length;
+      const data = await fetchAll(
+        getSupabase()
+          .from('items')
+          .select('item_code, notes, current_stock, min_stock_level')
+          .eq('is_active', true)
+      );
+      return (data || [])
+        .filter(i => matchesScope(isSubcontractItem(i), filters))
+        .filter(i => i.current_stock <= i.min_stock_level && i.min_stock_level > 0).length;
     }
-    return dbPrepare('SELECT COUNT(*) as count FROM items WHERE is_active = 1 AND current_stock <= min_stock_level AND min_stock_level > 0').get().count;
+    const rows = dbPrepare('SELECT item_code, notes, current_stock, min_stock_level FROM items WHERE is_active = 1 AND current_stock <= min_stock_level AND min_stock_level > 0').all();
+    return rows.filter(i => matchesScope(isSubcontractItem(i), filters)).length;
   },
 
   async getLowStockItems(filters = {}) {
@@ -607,9 +631,9 @@ const ItemsRepo = {
       if (filters.orderNumber) query = query.eq('order_number', filters.orderNumber);
       if (filters.purchaseNo) query = query.eq('purchase_no', filters.purchaseNo);
 
-      const { data, error } = await query;
-      if (error) throw error;
-      return data
+      const data = await fetchAll(query);
+      return (data || [])
+        .filter(i => matchesScope(isSubcontractItem(i), filters))
         .filter(i => i.current_stock <= i.min_stock_level && i.min_stock_level > 0)
         .map(i => ({ ...i, category_name: i.categories?.name }))
         .sort((a, b) => (a.current_stock - a.min_stock_level) - (b.current_stock - b.min_stock_level));
@@ -625,7 +649,8 @@ const ItemsRepo = {
     if (filters.purchaseNo) { where.push('i.purchase_no = ?'); params.push(filters.purchaseNo); }
 
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-    return dbPrepare(`SELECT i.*, c.name as category_name FROM items i LEFT JOIN categories c ON i.category_id = c.id ${w} ORDER BY (i.current_stock - i.min_stock_level) ASC`).all(...params);
+    return dbPrepare(`SELECT i.*, c.name as category_name FROM items i LEFT JOIN categories c ON i.category_id = c.id ${w} ORDER BY (i.current_stock - i.min_stock_level) ASC`).all(...params)
+      .filter(i => matchesScope(isSubcontractItem(i), filters));
   },
 
   async findMatchingItem(criteria) {

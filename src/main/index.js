@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 const path = require('path');
 
 let mainWindow = null;
@@ -23,17 +23,29 @@ if (!gotTheLock) {
   app.commandLine.appendSwitch('renderer-process-limit', '2');
 }
 
+// The window is frameless: the macOS-style traffic lights in the page drive these.
+// Alt+F4, Win+arrow snapping and double-clicking the title area still work natively.
+ipcMain.on('window:minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
+ipcMain.on('window:close', (event) => BrowserWindow.fromWebContents(event.sender)?.close());
+ipcMain.on('window:toggleMaximize', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win) return;
+  if (win.isMaximized()) win.unmaximize();
+  else win.maximize();
+});
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400, height: 900, minWidth: 1100, minHeight: 700,
     title: 'KADAL Inventory',
+    frame: false,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: false,
       // No DevTools in the installed app (also blocks the default Ctrl+Shift+I menu shortcut)
       devTools: !app.isPackaged,
     },
-    show: false, backgroundColor: '#0f1117', autoHideMenuBar: true,
+    show: false, backgroundColor: '#0b1836', autoHideMenuBar: true,
     icon: path.join(__dirname, '../../assets/logo.png'),
   });
 

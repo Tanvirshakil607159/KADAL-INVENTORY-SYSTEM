@@ -336,7 +336,7 @@ export default function PiApprovalEditor({
                             fontSize: 10,
                             fontWeight: 600,
                             background: 'rgba(16, 185, 129, 0.12)',
-                            color: '#10b981',
+                            color: 'var(--success)',
                             border: '1px solid rgba(16, 185, 129, 0.25)',
                             whiteSpace: 'nowrap',
                             maxWidth: 88,

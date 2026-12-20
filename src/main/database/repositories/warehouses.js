@@ -1,4 +1,5 @@
 const { dbPrepare, dbTransaction, getSupabase, isCloudEnabled } = require('../connection');
+const { isSubcontractItem, matchesScope } = require('../../../shared/subcontract-utils');
 
 function parseId(id) {
   if (id === undefined || id === null || id === 'undefined' || id === 'null') return null;
@@ -106,29 +107,31 @@ const WarehousesRepo = {
     `).all(parsedItemId);
   },
 
-  async getStockByWarehouse(warehouseId) {
+  async getStockByWarehouse(warehouseId, filters = {}) {
     const parsedWarehouseId = parseId(warehouseId);
     if (!parsedWarehouseId) return [];
     if (isCloudEnabled()) {
       const { data, error } = await getSupabase()
         .from('warehouse_stock')
-        .select('*, items(name, item_code, current_stock, unit)')
+        .select('*, items(name, item_code, notes, current_stock, unit)')
         .eq('warehouse_id', parsedWarehouseId);
       if (error) throw error;
-      return data.map(d => ({
-        ...d,
-        item_name: d.items?.name,
-        item_code: d.items?.item_code,
-        global_stock: d.items?.current_stock,
-        unit: d.items?.unit
-      }));
+      return (data || [])
+        .filter(d => matchesScope(isSubcontractItem(d.items), filters))
+        .map(d => ({
+          ...d,
+          item_name: d.items?.name,
+          item_code: d.items?.item_code,
+          global_stock: d.items?.current_stock,
+          unit: d.items?.unit
+        }));
     }
     return dbPrepare(`
-      SELECT ws.*, i.name as item_name, i.item_code as item_code, i.current_stock as global_stock, i.unit 
+      SELECT ws.*, i.name as item_name, i.item_code as item_code, i.notes as item_notes, i.current_stock as global_stock, i.unit 
       FROM warehouse_stock ws 
       JOIN items i ON ws.item_id = i.id 
       WHERE ws.warehouse_id = ?
-    `).all(parsedWarehouseId);
+    `).all(parsedWarehouseId).filter(d => matchesScope(isSubcontractItem({ item_code: d.item_code, notes: d.item_notes }), filters));
   },
 
   async setStock(warehouseId, itemId, quantity) {

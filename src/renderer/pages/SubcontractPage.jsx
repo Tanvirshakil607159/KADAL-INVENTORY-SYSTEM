@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Repeat, Package, FileText, Send, Factory, ClipboardList,
-  PackageCheck, Truck, Landmark, ChevronRight
+  PackageCheck, Truck, Landmark, ChevronRight, BarChart3
 } from 'lucide-react';
 import SubcontractInventoryTab from '../components/subcontract/SubcontractInventoryTab';
 import SubcontractPiTab from '../components/subcontract/SubcontractPiTab';
 import SubcontractIssueProductionTab from '../components/subcontract/SubcontractIssueProductionTab';
 import SubcontractChallanDeliveryTab from '../components/subcontract/SubcontractChallanDeliveryTab';
 import SubcontractGatePassBillTab from '../components/subcontract/SubcontractGatePassBillTab';
+import SubcontractReportView from '../components/subcontract/SubcontractReportView';
 
 const STAGES = [
   { id: 'inventory', step: 1, label: 'Client Raw & Inventory', short: 'Inventory', icon: Package },
@@ -18,6 +19,7 @@ const STAGES = [
   { id: 'delivery', step: 6, label: 'Delivery & Receipt', short: 'Delivery', icon: PackageCheck },
   { id: 'gate-pass', step: 7, label: 'Gate Pass', short: 'Gate Pass', icon: Truck },
   { id: 'bill', step: 8, label: 'Commercial Bill', short: 'Bill', icon: Landmark },
+  { id: 'report', step: 9, label: 'Subcontract Report', short: 'Report', icon: BarChart3 },
 ];
 
 export default function SubcontractPage() {
@@ -80,6 +82,7 @@ export default function SubcontractPage() {
       case 'delivery': return counts.pendingReceipts > 0 ? `${counts.pendingReceipts} pending` : counts.challans;
       case 'gate-pass': return counts.gatePasses;
       case 'bill': return counts.readyToBill > 0 ? `${counts.readyToBill} ready` : counts.bills;
+      case 'report': return counts.rawItems + counts.productItems;
       default: return 0;
     }
   };
@@ -168,6 +171,9 @@ export default function SubcontractPage() {
       )}
       {activeStage === 'bill' && (
         <SubcontractGatePassBillTab key="sc-bill" mode="bill" onDataChanged={refreshCounts} />
+      )}
+      {activeStage === 'report' && (
+        <SubcontractReportView />
       )}
     </div>
   );

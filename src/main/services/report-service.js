@@ -3,6 +3,12 @@ const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, lastDayOfMonth, localDay
 const ItemsRepo = require('../database/repositories/items');
 const StockTransactionsRepo = require('../database/repositories/stock-transactions');
 const ChallansRepo = require('../database/repositories/challans');
+const {
+  isSubcontractItem,
+  isSubcontractIssue,
+  isSubcontractChallan,
+  matchesScope,
+} = require('../../shared/subcontract-utils');
 
 // Helper to paginate Supabase queries
 async function fetchAllSupabase(queryBuilder, pageSize = 1000) {
@@ -53,14 +59,14 @@ const ReportService = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
 
-      // 1. Fetch all active items with supplier info
-      const allItems = await fetchAllSupabase(
+      // 1. Fetch all active items with supplier info (excluding Subcontract items by default)
+      const allItems = (await fetchAllSupabase(
         supabase.from('items')
           .select('*, categories(name), suppliers(name)')
           .eq('is_active', true)
           .order('name')
           .order('id')
-      );
+      )).filter(i => matchesScope(isSubcontractItem(i), filters));
 
       // 2. Fetch post-cutoff transactions to reverse them
       const postCutoffTxs = await fetchAllSupabase(
@@ -112,8 +118,8 @@ const ReportService = {
         supabase.from('issue_items')
           .select(`
             *, 
-            issues (issue_id, issue_type, recipient_name, issue_date, status),
-            items (name, item_code, unit, unit_price, currency, conversion_rate, style_name, purchase_no, order_number, size, color, buyer_name, category_id)
+            issues (issue_id, issue_type, recipient_name, issue_date, status, remarks),
+            items (name, item_code, notes, unit, unit_price, currency, conversion_rate, style_name, purchase_no, order_number, size, color, buyer_name, category_id)
           `)
           .order('id')
       );
@@ -122,6 +128,10 @@ const ReportService = {
       // We use issue_items' updated_at or rely on issue_date for filtering
       workingProcess = issueItems
         .filter(r => r.issues?.issue_type === 'FACTORY')
+        .filter(r => matchesScope(
+          isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks }) || isSubcontractItem(r.items),
+          filters
+        ))
         .filter(r => {
           // Only include issues made on or before cutoff date
           const issueDate = r.issues?.issue_date;
@@ -184,7 +194,8 @@ const ReportService = {
             + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
         ) > 0
         ORDER BY i.name
-      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql);
+      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql)
+        .filter(i => matchesScope(isSubcontractItem(i), filters));
 
       // Finished Goods
       finishedGoods = dbPrepare(`
@@ -208,7 +219,8 @@ const ReportService = {
             + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
         ) > 0
         ORDER BY i.name
-      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql);
+      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql)
+        .filter(i => matchesScope(isSubcontractItem(i), filters));
 
       // Working Process In Hand — only issues on or before cutoff
       workingProcess = dbPrepare(`
@@ -219,8 +231,8 @@ const ReportService = {
           COALESCE(ii.damage_quantity, 0) as damaged_qty,
           COALESCE(ii.rejected_quantity, 0) as rejected_qty,
           (ii.quantity - COALESCE(ii.returned_quantity,0) - COALESCE(ii.damage_quantity,0) - COALESCE(ii.rejected_quantity,0) - COALESCE(ii.consumed_quantity,0)) as outstanding,
-          iss.issue_id, iss.recipient_name, iss.issue_date, iss.status as issue_status,
-          it.name as item_name, it.item_code, COALESCE(ii.unit, it.unit) as unit,
+          iss.issue_id, iss.recipient_name, iss.issue_date, iss.status as issue_status, iss.remarks as issue_remarks,
+          it.name as item_name, it.item_code, it.notes as item_notes, COALESCE(ii.unit, it.unit) as unit,
           it.unit_price, it.currency, it.conversion_rate,
           COALESCE(NULLIF(ii.style_no, ''), it.style_name) as style_name,
           COALESCE(NULLIF(ii.purchase_no, ''), it.purchase_no) as purchase_no,
@@ -234,7 +246,11 @@ const ReportService = {
         AND datetime(iss.issue_date) <= ?
         AND (ii.quantity - COALESCE(ii.returned_quantity,0) - COALESCE(ii.damage_quantity,0) - COALESCE(ii.rejected_quantity,0) - COALESCE(ii.consumed_quantity,0)) > 0
         ORDER BY iss.issue_date DESC
-      `).all(cutoffSql);
+      `).all(cutoffSql)
+        .filter(r => matchesScope(
+          isSubcontractIssue({ issue_id: r.issue_id, remarks: r.issue_remarks }) || isSubcontractItem({ item_code: r.item_code, notes: r.item_notes }),
+          filters
+        ));
     }
 
     if (filters.categoryId) {
@@ -306,8 +322,8 @@ const ReportService = {
   },
 
   
-  async dailySummary(date) {
-    const stockSummary = await StockTransactionsRepo.getDailySummary(date);
+  async dailySummary(date, filters = {}) {
+    const stockSummary = await StockTransactionsRepo.getDailySummary(date, filters);
     let challansCreated = 0;
     let transactions = [];
     
@@ -316,32 +332,36 @@ const ReportService = {
       const start = dayStartIso(date);
       const end = dayEndIso(date);
       
-      const { count } = await supabase.from('challans')
-        .select('*', { count: 'exact', head: true })
+      const { data: chRows } = await supabase.from('challans')
+        .select('id, challan_number, notes')
         .gte('challan_date', start)
         .lte('challan_date', end);
-      challansCreated = count || 0;
+      challansCreated = (chRows || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
       
       const { data: txs } = await supabase.from('stock_transactions')
-        .select('*, items(name, item_code)')
+        .select('*, items(name, item_code, notes)')
         .gte('created_at', start)
         .lte('created_at', end)
         .order('created_at', { ascending: false });
         
-      transactions = (txs || []).map(t => ({
-        ...t,
-        item_name: t.items?.name,
-        item_code: t.items?.item_code
-      }));
+      transactions = (txs || [])
+        .filter(t => matchesScope(isSubcontractItem(t.items), filters))
+        .map(t => ({
+          ...t,
+          item_name: t.items?.name,
+          item_code: t.items?.item_code
+        }));
     } else {
       const s = dayStartSql(date), e = dayEndSql(date);
-      challansCreated = dbPrepare(`SELECT COUNT(*) as count FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).get(s, e)?.count || 0;
-      transactions = dbPrepare(`SELECT st.*, i.name as item_name, i.item_code FROM stock_transactions st JOIN items i ON st.item_id = i.id WHERE datetime(st.created_at) >= ? AND datetime(st.created_at) <= ? ORDER BY st.created_at DESC`).all(s, e);
+      challansCreated = dbPrepare(`SELECT id, challan_number, notes FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).all(s, e)
+        .filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
+      transactions = dbPrepare(`SELECT st.*, i.name as item_name, i.item_code, i.notes as item_notes FROM stock_transactions st JOIN items i ON st.item_id = i.id WHERE datetime(st.created_at) >= ? AND datetime(st.created_at) <= ? ORDER BY st.created_at DESC`).all(s, e)
+        .filter(t => matchesScope(isSubcontractItem({ item_code: t.item_code, notes: t.item_notes }), filters));
     }
     return { date, ...stockSummary, challansCreated, transactions };
   },
   
-  async monthlySummary(year, month) {
+  async monthlySummary(year, month, filters = {}) {
     const dateFrom = `${year}-${String(month).padStart(2,'0')}-01`;
     const dateTo = lastDayOfMonth(year, month); // real last day (Postgres rejects e.g. 2026-11-31)
     const start = dayStartIso(dateFrom);
@@ -354,14 +374,14 @@ const ReportService = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       
-      const { count } = await supabase.from('challans')
-        .select('*', { count: 'exact', head: true })
+      const { data: chRows } = await supabase.from('challans')
+        .select('id, challan_number, notes')
         .gte('challan_date', start)
         .lte('challan_date', end);
-      totalChallans = count || 0;
+      totalChallans = (chRows || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
 
       const { data: txs, error: txErr } = await supabase.from('stock_transactions')
-        .select('created_at, type, quantity, item_id, items(name, item_code)')
+        .select('created_at, type, quantity, item_id, items(name, item_code, notes)')
         .gte('created_at', start)
         .lte('created_at', end);
       if (txErr) throw txErr;
@@ -369,7 +389,7 @@ const ReportService = {
       const dbMap = {};
       const moversMap = {};
       
-      for (const t of (txs || [])) {
+      for (const t of (txs || []).filter(tx => matchesScope(isSubcontractItem(tx.items), filters))) {
         const d = localDay(t.created_at);
         if (!dbMap[d]) dbMap[d] = { date: d, total_in: 0, total_out: 0, transaction_count: 0 };
         dbMap[d].transaction_count++;
@@ -387,9 +407,25 @@ const ReportService = {
       topMovers = Object.values(moversMap).sort((a,b) => b.total_out - a.total_out).slice(0, 10);
     } else {
       const s = dayStartSql(dateFrom), e = dayEndSql(dateTo);
-      dailyBreakdown = dbPrepare(`SELECT DATE(created_at, 'localtime') as date, SUM(CASE WHEN type='IN' THEN quantity ELSE 0 END) as total_in, SUM(CASE WHEN type='OUT' THEN quantity ELSE 0 END) as total_out, COUNT(*) as transaction_count FROM stock_transactions WHERE datetime(created_at) >= ? AND datetime(created_at) <= ? GROUP BY DATE(created_at, 'localtime') ORDER BY date`).all(s, e);
-      totalChallans = dbPrepare(`SELECT COUNT(*) as count FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).get(s, e)?.count || 0;
-      topMovers = dbPrepare(`SELECT i.name, i.item_code, SUM(CASE WHEN st.type='OUT' THEN st.quantity ELSE 0 END) as total_out FROM stock_transactions st JOIN items i ON st.item_id = i.id WHERE datetime(st.created_at) >= ? AND datetime(st.created_at) <= ? GROUP BY st.item_id ORDER BY total_out DESC LIMIT 10`).all(s, e);
+      const txRows = dbPrepare(`SELECT st.created_at, st.type, st.quantity, st.item_id, DATE(st.created_at, 'localtime') as date, i.name, i.item_code, i.notes FROM stock_transactions st JOIN items i ON st.item_id = i.id WHERE datetime(st.created_at) >= ? AND datetime(st.created_at) <= ?`).all(s, e)
+        .filter(t => matchesScope(isSubcontractItem(t), filters));
+      const dbMap = {};
+      const moversMap = {};
+      for (const t of txRows) {
+        const d = t.date;
+        if (!dbMap[d]) dbMap[d] = { date: d, total_in: 0, total_out: 0, transaction_count: 0 };
+        dbMap[d].transaction_count++;
+        if (t.type === 'IN') dbMap[d].total_in += (t.quantity || 0);
+        if (t.type === 'OUT') {
+          dbMap[d].total_out += (t.quantity || 0);
+          if (!moversMap[t.item_id]) moversMap[t.item_id] = { name: t.name, item_code: t.item_code, total_out: 0 };
+          moversMap[t.item_id].total_out += (t.quantity || 0);
+        }
+      }
+      dailyBreakdown = Object.values(dbMap).sort((a, b) => a.date.localeCompare(b.date));
+      topMovers = Object.values(moversMap).sort((a, b) => b.total_out - a.total_out).slice(0, 10);
+      totalChallans = dbPrepare(`SELECT id, challan_number, notes FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).all(s, e)
+        .filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
     }
 
     return { year, month, dailyBreakdown, totalChallans, topMovers };
@@ -430,7 +466,7 @@ const ReportService = {
       LEFT JOIN suppliers s ON i.supplier_id = s.id
       WHERE ${where.join(' AND ')}
       ORDER BY i.name ASC, i.id ASC
-    `).all(...params);
+    `).all(...params).filter(i => matchesScope(isSubcontractItem(i), filters));
 
     const monthTxs = dbPrepare(`
       SELECT item_id, type, quantity, created_at, notes
@@ -458,6 +494,51 @@ const ReportService = {
     }
 
     return aggregateMonthlyMovementRows(items, monthTxs, afterEndTxs, priorLastInMap);
+  },
+
+  async subcontractReport(filters = {}) {
+    const {
+      buildSubcontractReportData,
+      fetchSubcontractReportSupabase,
+    } = await import('../../shared/subcontract-report.mjs');
+
+    if (isCloudEnabled()) {
+      return await fetchSubcontractReportSupabase(getSupabase(), filters, fetchAllSupabase);
+    }
+
+    const items = dbPrepare(`
+      SELECT i.*, c.name as category_name
+      FROM items i
+      LEFT JOIN categories c ON i.category_id = c.id
+      WHERE i.is_active = 1
+      ORDER BY i.id ASC
+    `).all().filter(i => isSubcontractItem(i));
+
+    const scIds = items.map(i => Number(i.id)).filter(Boolean);
+    const transactions = scIds.length > 0
+      ? dbPrepare(`SELECT id, item_id, type, quantity, created_at, reference, notes FROM stock_transactions WHERE item_id IN (${scIds.join(',')}) ORDER BY datetime(created_at) ASC`).all()
+      : [];
+    const issues = dbPrepare(`SELECT * FROM issues ORDER BY id ASC`).all();
+    const issueItems = dbPrepare(`SELECT * FROM issue_items ORDER BY id ASC`).all();
+    const productions = dbPrepare(`SELECT id, issue_id, product_item_id, product_name, production_quantity, wastage_quantity, created_at FROM factory_production ORDER BY id ASC`).all();
+    const pis = dbPrepare(`SELECT * FROM proforma_invoices ORDER BY id DESC`).all();
+    const piItems = dbPrepare(`SELECT * FROM proforma_invoice_items ORDER BY id ASC`).all();
+    const challans = dbPrepare(`SELECT * FROM challans ORDER BY id DESC`).all();
+    const challanItems = dbPrepare(`SELECT * FROM challan_items ORDER BY id ASC`).all();
+    const gatePasses = dbPrepare(`SELECT * FROM gate_passes ORDER BY id DESC`).all();
+
+    return buildSubcontractReportData({
+      items,
+      transactions,
+      issues,
+      issueItems,
+      productions,
+      pis,
+      piItems,
+      challans,
+      challanItems,
+      gatePasses,
+    }, filters);
   },
 };
 module.exports = ReportService;

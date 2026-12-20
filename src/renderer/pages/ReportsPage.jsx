@@ -3,6 +3,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import useStore from '../store/useStore';
 import { formatReportDate, getMonthWindow, getReportPeriodWindow } from '../../shared/monthly-stock-movement.mjs';
 import { Download, FileSpreadsheet, FileText, Eye, ArrowLeft, XCircle, Trash2, ArrowUpDown, ArrowUp, ArrowDown, ClipboardList } from 'lucide-react';
+import SubcontractReportView from '../components/subcontract/SubcontractReportView';
 
 const TABS = [
   { id: 'stock', label: 'Current Stock' },
@@ -16,6 +17,7 @@ const TABS = [
   { id: 'categoryDeliverySummary', label: 'Category Wise Delivery Summary' },
   { id: 'monthlyReport', label: 'Monthly Report' },
   { id: 'audit', label: '📋 Audit Report' },
+  { id: 'subcontract', label: 'Subcontract' },
 ];
 
 const PAGE_SIZE = 100;
@@ -224,6 +226,10 @@ export default function ReportsPage() {
 
   // loadReport as a stable callback
   const loadReport = useCallback(async () => {
+    if (activeTab === 'subcontract') {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       let res;
@@ -1060,7 +1066,7 @@ export default function ReportsPage() {
                   <td></td>
                   <td className="text-right text-mono fw-bold">
                     {sumTotalBDT > 0 && <div>{fmtBDT2(sumTotalBDT)}</div>}
-                    {sumTotalUSD > 0 && <div style={{ color: '#f59e0b' }}>{fmtUSD2(sumTotalUSD)}</div>}
+                    {sumTotalUSD > 0 && <div style={{ color: 'var(--warning)' }}>{fmtUSD2(sumTotalUSD)}</div>}
                   </td>
                   <td></td>
                 </tr>
@@ -1122,7 +1128,7 @@ export default function ReportsPage() {
                   <td className="text-center text-mono text-muted">{r.unique_items}</td>
                   <td className="text-right text-mono fw-bold text-success">{r.total_delivered.toLocaleString()}</td>
                   <td className="text-right text-mono">{r.total_value_bdt > 0 ? fmtBDT2(r.total_value_bdt) : '-'}</td>
-                  <td className="text-right text-mono" style={{ color: '#f59e0b' }}>{r.total_value_usd > 0 ? fmtUSD2(r.total_value_usd) : '-'}</td>
+                  <td className="text-right text-mono" style={{ color: 'var(--warning)' }}>{r.total_value_usd > 0 ? fmtUSD2(r.total_value_usd) : '-'}</td>
                 </tr>
               ))}</tbody>
               <tfoot>
@@ -1131,7 +1137,7 @@ export default function ReportsPage() {
                   <td className="text-center text-mono fw-bold">{sumUniqueItems.toLocaleString()}</td>
                   <td className="text-right text-mono">{sumTotalQty.toLocaleString()}</td>
                   <td className="text-right text-mono fw-bold">{sumTotalBDT > 0 ? fmtBDT2(sumTotalBDT) : '-'}</td>
-                  <td className="text-right text-mono fw-bold" style={{ color: '#f59e0b' }}>{sumTotalUSD > 0 ? fmtUSD2(sumTotalUSD) : '-'}</td>
+                  <td className="text-right text-mono fw-bold" style={{ color: 'var(--warning)' }}>{sumTotalUSD > 0 ? fmtUSD2(sumTotalUSD) : '-'}</td>
                 </tr>
               </tfoot>
             </table>
@@ -1183,7 +1189,7 @@ export default function ReportsPage() {
                       </div>
                       <div style={{ textAlign: 'right' }}>
                         {s.bdt > 0 && <div style={{ fontWeight: 700, fontSize: 13 }}>{fmtBDT(s.bdt)}</div>}
-                        {s.usd > 0 && <div style={{ fontWeight: 700, fontSize: 13, color: '#f59e0b' }}>{fmtUSD(s.usd)}</div>}
+                        {s.usd > 0 && <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--warning)' }}>{fmtUSD(s.usd)}</div>}
                       </div>
                     </div>
                   ))}
@@ -1226,7 +1232,7 @@ export default function ReportsPage() {
                   <td></td>
                   <td className="text-right text-mono fw-bold">
                     {totalBDT > 0 && <div>{fmtBDT(totalBDT)}</div>}
-                    {totalUSD > 0 && <div style={{ color: '#f59e0b' }}>{fmtUSD(totalUSD)}</div>}
+                    {totalUSD > 0 && <div style={{ color: 'var(--warning)' }}>{fmtUSD(totalUSD)}</div>}
                   </td>
                   <td></td>
                 </tr>
@@ -1386,7 +1392,7 @@ export default function ReportsPage() {
             <td className="text-right text-mono">{r.issued_qty}</td>
             <td className="text-right text-mono text-muted">{r.consumed_qty}</td>
             <td className="text-right text-mono text-muted">{r.returned_qty}</td>
-            <td className="text-right text-mono fw-bold" style={{ color: '#f59e0b' }}>{r.outstanding}</td>
+            <td className="text-right text-mono fw-bold" style={{ color: 'var(--warning)' }}>{r.outstanding}</td>
             <td>{r.unit}</td>
             <td className="text-right text-mono">
               {r.currency === 'USD' ? '$' : '৳'}{Number(r.unit_price || 0).toFixed(2)}
@@ -1405,7 +1411,7 @@ export default function ReportsPage() {
             <td className="text-right text-mono">{items.reduce((s, r) => s + (r.issued_qty || 0), 0)}</td>
             <td className="text-right text-mono">{items.reduce((s, r) => s + (r.consumed_qty || 0), 0)}</td>
             <td className="text-right text-mono">{items.reduce((s, r) => s + (r.returned_qty || 0), 0)}</td>
-            <td className="text-right text-mono" style={{ color: '#f59e0b' }}>{items.reduce((s, r) => s + (r.outstanding || 0), 0)}</td>
+            <td className="text-right text-mono" style={{ color: 'var(--warning)' }}>{items.reduce((s, r) => s + (r.outstanding || 0), 0)}</td>
             <td></td>
             <td></td>
             <td className="text-right text-mono fw-bold">
@@ -1446,7 +1452,7 @@ export default function ReportsPage() {
             </td>
             <td>{[r.size, r.color].filter(Boolean).join(' / ') || '-'}</td>
             <td>{r.buyer_name || '-'}</td>
-            <td className="text-right text-mono fw-bold" style={{ color: '#10b981' }}>{r.current_stock}</td>
+            <td className="text-right text-mono fw-bold" style={{ color: 'var(--success)' }}>{r.current_stock}</td>
             <td>{r.unit}</td>
             <td className="text-right text-mono">
               {r.currency === 'USD' ? '$' : '৳'}{Number(r.unit_price || 0).toFixed(2)}
@@ -1463,7 +1469,7 @@ export default function ReportsPage() {
           <tr style={{ fontWeight: 700, background: 'var(--card-bg)' }}>
             <td colSpan={4} style={{ textAlign: 'right' }}>Total:</td>
             <td></td>
-            <td className="text-right text-mono" style={{ color: '#10b981' }}>{items.reduce((s, r) => s + (r.current_stock || 0), 0)}</td>
+            <td className="text-right text-mono" style={{ color: 'var(--success)' }}>{items.reduce((s, r) => s + (r.current_stock || 0), 0)}</td>
             <td></td>
             <td></td>
             <td className="text-right text-mono fw-bold">
@@ -1506,7 +1512,7 @@ export default function ReportsPage() {
             <td>{[r.size, r.color].filter(Boolean).join(' / ') || '-'}</td>
             <td>{r.buyer_name || '-'}</td>
             <td style={{ fontSize: 12 }}>{r.supplier_name || '-'}</td>
-            <td className="text-right text-mono fw-bold" style={{ color: '#6366f1' }}>{r.current_stock}</td>
+            <td className="text-right text-mono fw-bold" style={{ color: 'var(--primary)' }}>{r.current_stock}</td>
             <td>{r.unit}</td>
             <td className="text-right text-mono">
               {r.currency === 'USD' ? '$' : '৳'}{Number(r.unit_price || 0).toFixed(2)}
@@ -1523,7 +1529,7 @@ export default function ReportsPage() {
           <tr style={{ fontWeight: 700, background: 'var(--card-bg)' }}>
             <td colSpan={5} style={{ textAlign: 'right' }}>Total:</td>
             <td></td>
-            <td className="text-right text-mono" style={{ color: '#6366f1' }}>{items.reduce((s, r) => s + (r.current_stock || 0), 0)}</td>
+            <td className="text-right text-mono" style={{ color: 'var(--primary)' }}>{items.reduce((s, r) => s + (r.current_stock || 0), 0)}</td>
             <td></td>
             <td></td>
             <td className="text-right text-mono fw-bold">
@@ -1608,6 +1614,10 @@ export default function ReportsPage() {
         {TABS.map(t => <button key={t.id} className={`tab ${activeTab === t.id ? 'active' : ''}`} onClick={() => { setActiveTab(t.id); setSearch(''); }}>{t.label}</button>)}
       </div>
 
+      {activeTab === 'subcontract' ? (
+        <SubcontractReportView />
+      ) : (
+        <>
       <div className="toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
         <div className="toolbar-left" style={{ flexWrap: 'wrap', gap: 10 }}>
           {(activeTab === 'stock' || activeTab === 'movement' || activeTab === 'monthlyStockMovement' || activeTab === 'challan' || activeTab === 'itemChallan' || activeTab === 'dailyDelivery' || activeTab === 'itemDeliverySummary' || activeTab === 'categoryDeliverySummary' || activeTab === 'monthlyReport') && (
@@ -1705,6 +1715,8 @@ export default function ReportsPage() {
         pageSize={PAGE_SIZE}
         onPageChange={handlePageChange}
       />
+        </>
+      )}
     </div>
   );
 }

@@ -1,6 +1,13 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('kadal', {
+  // Frameless window controls (macOS-style traffic lights)
+  window: {
+    minimize: () => ipcRenderer.send('window:minimize'),
+    toggleMaximize: () => ipcRenderer.send('window:toggleMaximize'),
+    close: () => ipcRenderer.send('window:close'),
+  },
+
   // Auth
   auth: {
     login: (username, password) => ipcRenderer.invoke('auth:login', username, password),
@@ -117,6 +124,7 @@ contextBridge.exposeInMainWorld('kadal', {
     employeeOutstandingReport: (filters) => ipcRenderer.invoke('reports:employeeOutstandingReport', filters),
     issueReturnSummary: (filters) => ipcRenderer.invoke('reports:issueReturnSummary', filters),
     auditReport: (filters) => ipcRenderer.invoke('reports:auditReport', filters),
+    subcontractReport: (filters) => ipcRenderer.invoke('reports:subcontractReport', filters),
   },
   approvals: {
     getAll: (status) => ipcRenderer.invoke('approvals:getAll', status),

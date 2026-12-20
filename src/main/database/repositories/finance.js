@@ -7,6 +7,33 @@ const {
   stripSubcontractTags,
   matchesScope,
 } = require('../../../shared/subcontract-utils');
+const {
+  computePiFulfillment,
+  fetchCandidateChallanItemsForPisCloud,
+} = require('../../../shared/multi-pi-reconciliation');
+
+function fetchCandidateChallanItemsSqlite(piItems = []) {
+  const piItemIds = [...new Set((piItems || []).map(p => Number(p.id)).filter(Boolean))];
+  const invItemIds = [...new Set((piItems || []).map(p => Number(p.item_id)).filter(Boolean))];
+  if (piItemIds.length === 0 && invItemIds.length === 0) return [];
+  const clauses = [];
+  const params = [];
+  if (piItemIds.length > 0) {
+    clauses.push(`ci.pi_item_id IN (${piItemIds.map(() => '?').join(',')})`);
+    params.push(...piItemIds);
+  }
+  if (invItemIds.length > 0) {
+    clauses.push(`(ci.pi_item_id IS NULL AND ci.item_id IN (${invItemIds.map(() => '?').join(',')}))`);
+    params.push(...invItemIds);
+  }
+  return dbPrepare(`
+    SELECT ci.id, ci.challan_id, ci.item_id, ci.pi_item_id, ci.quantity, ci.received_quantity,
+           c.challan_number, c.challan_date, c.receiver_name, c.received_status, c.received_at, c.received_by, c.received_notes, c.pi_id, c.status
+    FROM challan_items ci
+    JOIN challans c ON ci.challan_id = c.id
+    WHERE c.status = 'ACTIVE' AND (${clauses.join(' OR ')})
+  `).all(...params);
+}
 
 function extractPrefix(name) {
   if (!name) return 'KADAL';
@@ -334,21 +361,11 @@ const FinanceRepo = {
         const { data, error } = await query;
         if (error) throw error;
 
-        const piIds = (data || []).map(p => p.id);
+        const allPiLines = (data || []).flatMap(p => p.proforma_invoice_items || []);
         let challanItemsData = [];
-        if (piIds.length > 0) {
+        if (allPiLines.length > 0) {
           try {
-            // Batch sizes for IN queries to avoid URL length issues
-            const batchSize = 100;
-            for (let i = 0; i < piIds.length; i += batchSize) {
-              const batchIds = piIds.slice(i, i + batchSize);
-              const { data: ciData } = await supabase.from('challan_items').select(`
-                quantity, received_quantity, challans!inner(pi_id, status)
-              `).in('challans.pi_id', batchIds).eq('challans.status', 'ACTIVE');
-              if (ciData) {
-                challanItemsData.push(...ciData);
-              }
-            }
+            challanItemsData = await fetchCandidateChallanItemsForPisCloud(supabase, allPiLines);
           } catch (e) {
             console.warn('[FinanceRepo] Cloud challan stats fetch failed:', e.message);
           }
@@ -356,39 +373,19 @@ const FinanceRepo = {
 
         let result = (data || []).map(pi => {
           const items = pi.proforma_invoice_items || [];
-          const totalOrdered = Number(pi.total_quantity) || items.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
-          
-          const piChallanItems = challanItemsData.filter(ci => ci.challans && ci.challans.pi_id === pi.id);
-          const totalDispatched = piChallanItems.reduce((s, ci) => s + (Number(ci.quantity) || 0), 0);
-          const totalReceived = piChallanItems.reduce((s, ci) => s + (Number(ci.received_quantity) || 0), 0);
-          
-          let allItemsFull = true;
-          if (items.length > 0) {
-            for (const item of items) {
-              const orderQty = Number(item.quantity) || 0;
-              let received = 0;
-              const matchedRows = piChallanItems.filter(r => r.item_id === item.item_id || r.pi_item_id === item.id);
-              matchedRows.forEach(r => { received += Number(r.received_quantity) || 0; });
-              if (orderQty > 0 && received < orderQty) {
-                allItemsFull = false;
-              }
-            }
-          } else {
-            allItemsFull = totalOrdered > 0 && totalReceived >= totalOrdered;
-          }
-
-          const pct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : 100;
+          const recon = computePiFulfillment(pi, items, challanItemsData);
 
           return normalizePi({
             ...pi,
+            _multiPiReconciled: true,
             created_by_name: pi.users?.full_name,
             items,
-            total_ordered: totalOrdered,
-            dispatched_quantity: totalDispatched,
-            received_quantity: totalReceived,
-            fulfillment_pct: pct,
-            is_100_percent_received: (allItemsFull || totalReceived >= totalOrdered) && totalOrdered > 0,
-            can_transfer_to_bill: (allItemsFull || totalReceived >= totalOrdered) && totalOrdered > 0 && pi.status !== 'BILLED'
+            total_ordered: recon.totalOrdered,
+            dispatched_quantity: recon.totalDispatched,
+            received_quantity: recon.totalReceived,
+            fulfillment_pct: recon.overallFulfillmentPct,
+            is_100_percent_received: recon.is100PercentReceived,
+            can_transfer_to_bill: recon.canTransferToBill
           });
         }).filter(pi => matchesScope(pi.is_subcontract, filters));
 
@@ -444,33 +441,20 @@ const FinanceRepo = {
     `;
     const rows = dbPrepare(sql).all(...params);
 
-    // Fetch items for each PI and compute fulfillment
+    // Fetch items for each PI and compute strict item-level fulfillment
     return rows.map(pi => {
       const items = dbPrepare(`SELECT * FROM proforma_invoice_items WHERE pi_id = ? ORDER BY sl_no ASC, id ASC`).all(pi.id);
-      
-      const challanStats = dbPrepare(`
-        SELECT 
-          COALESCE(SUM(ci.quantity), 0) as dispatched_qty,
-          COALESCE(SUM(ci.received_quantity), 0) as received_qty
-        FROM challan_items ci
-        JOIN challans c ON ci.challan_id = c.id
-        WHERE c.pi_id = ? AND c.status = 'ACTIVE'
-      `).get(pi.id) || { dispatched_qty: 0, received_qty: 0 };
-
-      const totalOrdered = Number(pi.total_quantity) || items.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
-      const totalDispatched = Number(challanStats.dispatched_qty) || 0;
-      const totalReceived = Number(challanStats.received_qty) || 0;
-      const fulfillmentPct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : (pi.bill_number ? 100 : 0);
-      const is100PercentReceived = totalOrdered > 0 && totalReceived >= totalOrdered;
+      const candidateCis = fetchCandidateChallanItemsSqlite(items);
+      const recon = computePiFulfillment(pi, items, candidateCis);
 
       return normalizePi({
         ...pi,
         items,
-        dispatched_quantity: totalDispatched,
-        received_quantity: totalReceived,
-        fulfillment_pct: fulfillmentPct,
-        is_100_percent_received: is100PercentReceived,
-        can_transfer_to_bill: is100PercentReceived && pi.status !== 'BILLED'
+        dispatched_quantity: recon.totalDispatched,
+        received_quantity: recon.totalReceived,
+        fulfillment_pct: recon.overallFulfillmentPct,
+        is_100_percent_received: recon.is100PercentReceived,
+        can_transfer_to_bill: recon.canTransferToBill
       });
     }).filter(pi => matchesScope(pi.is_subcontract, filters));
   },
@@ -492,38 +476,14 @@ const FinanceRepo = {
         data.created_by_name = data.users?.full_name;
         data.items = (data.proforma_invoice_items || []).sort((a, b) => a.sl_no - b.sl_no);
 
-        const { data: ciData } = await supabase.from('challan_items').select(`
-          quantity, received_quantity, challans!inner(pi_id, status)
-        `).eq('challans.pi_id', id).eq('challans.status', 'ACTIVE');
-        
-        const totalDispatched = (ciData || []).reduce((s, ci) => s + (Number(ci.quantity) || 0), 0);
-        const totalReceived = (ciData || []).reduce((s, ci) => s + (Number(ci.received_quantity) || 0), 0);
-        
-        const totalOrdered = Number(data.total_quantity) || data.items.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
-        const fulfillmentPct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : (data.bill_number ? 100 : 0);
-        
-        let allItemsFull = true;
-        if (data.items.length > 0) {
-          for (const item of data.items) {
-            const orderQty = Number(item.quantity) || 0;
-            let received = 0;
-            const matchedRows = (ciData || []).filter(r => r.item_id === item.item_id || r.pi_item_id === item.id);
-            matchedRows.forEach(r => { received += Number(r.received_quantity) || 0; });
-            if (orderQty > 0 && received < orderQty) {
-              allItemsFull = false;
-            }
-          }
-        } else {
-          allItemsFull = totalOrdered > 0 && totalReceived >= totalOrdered;
-        }
-        
-        const is100PercentReceived = (allItemsFull || totalReceived >= totalOrdered) && totalOrdered > 0;
+        const candidateCis = await fetchCandidateChallanItemsForPisCloud(supabase, data.items);
+        const recon = computePiFulfillment(data, data.items, candidateCis);
 
-        data.dispatched_quantity = totalDispatched;
-        data.received_quantity = totalReceived;
-        data.fulfillment_pct = fulfillmentPct;
-        data.is_100_percent_received = is100PercentReceived;
-        data.can_transfer_to_bill = is100PercentReceived && data.status !== 'BILLED';
+        data.dispatched_quantity = recon.totalDispatched;
+        data.received_quantity = recon.totalReceived;
+        data.fulfillment_pct = recon.overallFulfillmentPct;
+        data.is_100_percent_received = recon.is100PercentReceived;
+        data.can_transfer_to_bill = recon.canTransferToBill;
 
         return normalizePi(data);
       } catch (cloudErr) {
@@ -540,6 +500,13 @@ const FinanceRepo = {
 
     if (pi) {
       pi.items = dbPrepare(`SELECT * FROM proforma_invoice_items WHERE pi_id = ? ORDER BY sl_no ASC, id ASC`).all(id);
+      const candidateCis = fetchCandidateChallanItemsSqlite(pi.items);
+      const recon = computePiFulfillment(pi, pi.items, candidateCis);
+      pi.dispatched_quantity = recon.totalDispatched;
+      pi.received_quantity = recon.totalReceived;
+      pi.fulfillment_pct = recon.overallFulfillmentPct;
+      pi.is_100_percent_received = recon.is100PercentReceived;
+      pi.can_transfer_to_bill = recon.canTransferToBill;
     }
     return normalizePi(pi);
   },
@@ -1253,96 +1220,56 @@ const FinanceRepo = {
     const pi = await this.getById(id);
     if (!pi) return null;
 
-    let challans = [];
+    const piItems = pi.items || [];
     let chItemRowsAll = [];
+    const challanById = new Map();
 
     if (isCloudEnabled()) {
       try {
         const supabase = getSupabase();
-        const { data: cData } = await supabase.from('challans')
-          .select('id, challan_number, challan_date, receiver_name, received_status, received_at, received_by, received_notes')
-          .eq('pi_id', id)
-          .eq('status', 'ACTIVE')
-          .order('challan_date', { ascending: false });
-        challans = cData || [];
-
-        const { data: ciData } = await supabase.from('challan_items')
-          .select('quantity, received_quantity, item_id, pi_item_id, challans!inner(pi_id, status)')
-          .eq('challans.pi_id', id)
-          .eq('challans.status', 'ACTIVE');
-        chItemRowsAll = ciData || [];
+        chItemRowsAll = await fetchCandidateChallanItemsForPisCloud(supabase, piItems);
+        for (const ci of chItemRowsAll) {
+          if (ci.challans && ci.challans.id) {
+            challanById.set(Number(ci.challans.id), ci.challans);
+          }
+        }
       } catch (e) {
         console.warn('[FinanceRepo] Cloud getPiReconciliation failed:', e.message);
       }
     } else {
-      challans = dbPrepare(`
-        SELECT c.id, c.challan_number, c.challan_date, c.receiver_name, c.received_status, c.received_at, c.received_by, c.received_notes
-        FROM challans c
-        WHERE c.pi_id = ? AND c.status = 'ACTIVE'
-        ORDER BY c.challan_date DESC
-      `).all(id);
-
-      chItemRowsAll = dbPrepare(`
-        SELECT ci.quantity, ci.received_quantity, ci.item_id, ci.pi_item_id
-        FROM challan_items ci
-        JOIN challans c ON ci.challan_id = c.id
-        WHERE c.pi_id = ? AND c.status = 'ACTIVE'
-      `).all(id);
+      chItemRowsAll = fetchCandidateChallanItemsSqlite(piItems);
+      for (const ci of chItemRowsAll) {
+        challanById.set(Number(ci.challan_id), {
+          id: ci.challan_id,
+          challan_number: ci.challan_number,
+          challan_date: ci.challan_date,
+          receiver_name: ci.receiver_name,
+          received_status: ci.received_status,
+          received_at: ci.received_at,
+          received_by: ci.received_by,
+          received_notes: ci.received_notes,
+          status: ci.status,
+        });
+      }
     }
 
-    // Get item breakdown
-    const piItems = pi.items || [];
-    let totalOrdered = 0;
-    let totalDispatched = 0;
-    let totalReceived = 0;
-
-    const reconciledItems = piItems.map(item => {
-      const orderQty = Number(item.quantity) || 0;
-      totalOrdered += orderQty;
-
-      let dispatched = 0;
-      let received = 0;
-
-      const matchedRows = chItemRowsAll.filter(r => r.item_id === item.item_id || r.pi_item_id === item.id);
-
-      matchedRows.forEach(row => {
-        dispatched += Number(row.quantity) || 0;
-        received += Number(row.received_quantity) || 0;
-      });
-
-      totalDispatched += dispatched;
-      totalReceived += received;
-
-      const shortage = Math.max(0, dispatched - received);
-      const remainingToReceive = Math.max(0, orderQty - received);
-      const pct = orderQty > 0 ? Math.min(100, Math.round((received / orderQty) * 100)) : 100;
-
-      return {
-        ...item,
-        orderQuantity: orderQty,
-        dispatchedQuantity: dispatched,
-        receivedQuantity: received,
-        shortageQuantity: shortage,
-        remainingToReceive,
-        fulfillmentPct: pct,
-        isFullyReceived: received >= orderQty && orderQty > 0
-      };
-    });
-
-    const allItemsFull = reconciledItems.every(i => i.isFullyReceived);
-    const is100PercentReceived = totalOrdered > 0 && (allItemsFull || totalReceived >= totalOrdered);
-    const overallPct = totalOrdered > 0 ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100)) : 100;
+    const recon = computePiFulfillment(pi, piItems, chItemRowsAll);
+    const challans = recon.matchedChallanIds
+      .map(cid => challanById.get(Number(cid)))
+      .filter(Boolean)
+      .sort((a, b) => new Date(b.challan_date || 0) - new Date(a.challan_date || 0));
 
     return {
+      _multiPiReconciled: true,
       pi,
-      items: reconciledItems,
+      items: recon.items,
       challans,
-      totalOrdered,
-      totalDispatched,
-      totalReceived,
-      overallFulfillmentPct: overallPct,
-      is100PercentReceived,
-      canTransferToBill: is100PercentReceived && pi.status !== 'BILLED'
+      totalOrdered: recon.totalOrdered,
+      totalDispatched: recon.totalDispatched,
+      totalReceived: recon.totalReceived,
+      overallFulfillmentPct: recon.overallFulfillmentPct,
+      is100PercentReceived: recon.is100PercentReceived,
+      canTransferToBill: recon.canTransferToBill
     };
   },
 

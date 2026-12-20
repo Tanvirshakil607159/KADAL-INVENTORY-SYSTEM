@@ -203,25 +203,33 @@ const StockTransactionsRepo = {
     return rows.filter(r => matchesScope(isSubcontractItem(r), filters));
   },
 
-  async getDailySummary(date) {
+  async getDailySummary(date, filters = {}) {
     if (isCloudEnabled()) {
       const start = dayStartIso(date);
       const end = dayEndIso(date);
       const { data, error } = await getSupabase()
         .from('stock_transactions')
-        .select('id, type, quantity')
+        .select('id, type, quantity, items(item_code, notes)')
         .gte('created_at', start)
         .lte('created_at', end);
       if (error) throw error;
+      const scoped = (data || []).filter(t => matchesScope(isSubcontractItem(t.items), filters));
 
       return {
-        in_transactions: data.filter(t => t.type === 'IN').length,
-        out_transactions: data.filter(t => t.type === 'OUT').length,
-        total_in_qty: data.filter(t => t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0),
-        total_out_qty: data.filter(t => t.type === 'OUT').reduce((sum, t) => sum + t.quantity, 0)
+        in_transactions: scoped.filter(t => t.type === 'IN').length,
+        out_transactions: scoped.filter(t => t.type === 'OUT').length,
+        total_in_qty: scoped.filter(t => t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0),
+        total_out_qty: scoped.filter(t => t.type === 'OUT').reduce((sum, t) => sum + t.quantity, 0)
       };
     }
-    return dbPrepare(`SELECT COUNT(DISTINCT CASE WHEN type = 'IN' THEN id END) as in_transactions, COUNT(DISTINCT CASE WHEN type = 'OUT' THEN id END) as out_transactions, COALESCE(SUM(CASE WHEN type = 'IN' THEN quantity ELSE 0 END), 0) as total_in_qty, COALESCE(SUM(CASE WHEN type = 'OUT' THEN quantity ELSE 0 END), 0) as total_out_qty FROM stock_transactions WHERE datetime(created_at) >= ? AND datetime(created_at) <= ?`).get(dayStartSql(date), dayEndSql(date));
+    const rows = dbPrepare(`SELECT st.id, st.type, st.quantity, i.item_code, i.notes FROM stock_transactions st JOIN items i ON st.item_id = i.id WHERE datetime(st.created_at) >= ? AND datetime(st.created_at) <= ?`).all(dayStartSql(date), dayEndSql(date))
+      .filter(t => matchesScope(isSubcontractItem(t), filters));
+    return {
+      in_transactions: rows.filter(t => t.type === 'IN').length,
+      out_transactions: rows.filter(t => t.type === 'OUT').length,
+      total_in_qty: rows.filter(t => t.type === 'IN').reduce((sum, t) => sum + (t.quantity || 0), 0),
+      total_out_qty: rows.filter(t => t.type === 'OUT').reduce((sum, t) => sum + (t.quantity || 0), 0),
+    };
   },
 
   async getFieldSuggestions(field, query = '') {

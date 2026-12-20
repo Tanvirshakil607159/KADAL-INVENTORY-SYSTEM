@@ -182,6 +182,9 @@ export default function ChallanHistoryPage() {
               <p className="text-muted" style={{ fontSize: 12 }}>Details</p>
               <p>Date: <strong>{new Date(detail.challan_date).toLocaleDateString('en-GB')}</strong></p>
               <p>Truck Number: <strong>{detail.truck_number || detail.track_number || '-'}</strong></p>
+              {(detail.pi_numbers_label || detail.pi_number) && (
+                <p>Linked PI(s): <strong style={{ color: 'var(--accent)' }}>{detail.pi_numbers_label || detail.pi_number}</strong></p>
+              )}
               <p>Status: <span className={`badge badge-${detail.status === 'ACTIVE' ? 'success' : 'danger'}`}>{detail.status === 'ACTIVE' ? 'Active' : 'Inactive'}</span></p>
               <p>Created by: {detail.created_by_name}</p>
             </div>
@@ -216,7 +219,14 @@ export default function ChallanHistoryPage() {
                       <td>{idx + 1}</td>
                       <td>
                         <div style={{ fontWeight: 600 }}>{item.item_name}</div>
-                        <div className="text-mono" style={{ fontSize: 11, color: 'var(--accent)' }}>{item.item_code}</div>
+                        <div className="text-mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+                          {item.item_code}
+                          {item.item_pi_number && (
+                            <span style={{ marginLeft: 6, padding: '1px 6px', borderRadius: 4, background: 'rgba(99,102,241,0.12)', color: 'var(--primary)', fontWeight: 600, fontSize: 10 }}>
+                              PI: {item.item_pi_number}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ fontSize: 12 }}>
                         <div>{item.style_name || '-'}</div>

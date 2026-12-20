@@ -7,6 +7,12 @@ import {
   stripSubcontractTags,
   matchesScope,
 } from '../../shared/subcontract-utils.mjs';
+import {
+  enrichChallansWithMultiPiCloud,
+  resolveMultiPiForItemsCloud,
+  getAffectedPiIdsForChallanCloud,
+  syncAffectedPisCloud,
+} from '../../shared/multi-pi-reconciliation.mjs';
 
 function stripTruckTag(notes) {
   if (!notes) return null;
@@ -50,15 +56,13 @@ export const challansApi = {
     const supabase = getSupabase();
     let query = supabase.from('challans').select(`
       *,
-      challan_items:challan_items(quantity, items(name, buyer_name, style_name, order_number, purchase_no, unit_price, currency)),
+      challan_items:challan_items(id, item_id, pi_item_id, quantity, received_quantity, items(name, buyer_name, style_name, order_number, purchase_no, unit_price, currency)),
       created_by_user:users!challans_created_by_fkey (full_name),
       cancelled_by_user:users!challans_cancelled_by_fkey (full_name)
     `).order('challan_date', { ascending: false });
 
     if (filters.status) query = query.eq('status', filters.status);
     if (filters.receivedStatus) query = query.eq('received_status', filters.receivedStatus);
-    if (filters.piId) query = query.eq('pi_id', filters.piId);
-    if (filters.onlyWithPi) query = query.not('pi_id', 'is', null);
     if (filters.receiverName) query = query.ilike('receiver_name', `%${filters.receiverName}%`);
     if (filters.dateFrom) query = query.gte('challan_date', dayStartIso(filters.dateFrom));
     if (filters.dateTo) query = query.lte('challan_date', dayEndIso(filters.dateTo));
@@ -67,6 +71,7 @@ export const challansApi = {
     const { data, error } = await query.limit(limit);
     if (error) throw error;
     if (data) {
+      await enrichChallansWithMultiPiCloud(supabase, data);
       data.forEach(d => {
         normalizeChallanTruck(d);
         d.created_by_name = d.created_by_user?.full_name;
@@ -74,6 +79,7 @@ export const challansApi = {
         const ci = d.challan_items || [];
         d.item_count = ci.length;
         d.total_quantity = ci.reduce((sum, item) => sum + (item.quantity || 0), 0);
+        d.total_received_quantity = ci.reduce((sum, item) => sum + (Number(item.received_quantity) || 0), 0);
         d.item_names = ci.map(item => item.items?.name).filter(Boolean).join(', ');
         d.buyer_names = [...new Set(ci.map(item => item.items?.buyer_name).filter(Boolean))].join(', ');
         d.style_names = [...new Set(ci.map(item => item.items?.style_name).filter(Boolean))].join(', ');
@@ -81,7 +87,14 @@ export const challansApi = {
         d.purchase_nos = [...new Set(ci.map(item => item.items?.purchase_no).filter(Boolean))].join(', ');
       });
 
-      const scopedData = data.filter(d => matchesScope(d.is_subcontract, filters));
+      let scopedData = data.filter(d => matchesScope(d.is_subcontract, filters));
+      if (filters.onlyWithPi) {
+        scopedData = scopedData.filter(d => d.pi_id != null || (Array.isArray(d.pi_ids) && d.pi_ids.length > 0));
+      }
+      if (filters.piId) {
+        const targetPid = Number(filters.piId);
+        scopedData = scopedData.filter(d => Number(d.pi_id) === targetPid || (Array.isArray(d.pi_ids) && d.pi_ids.includes(targetPid)));
+      }
 
       if (filters.search) {
         const s = filters.search.toLowerCase();
@@ -89,6 +102,8 @@ export const challansApi = {
           (d.challan_number && d.challan_number.toLowerCase().includes(s)) ||
           (d.receiver_name && d.receiver_name.toLowerCase().includes(s)) ||
           (d.truck_number && d.truck_number.toLowerCase().includes(s)) ||
+          (d.pi_numbers_label && d.pi_numbers_label.toLowerCase().includes(s)) ||
+          (d.pi_number && d.pi_number.toLowerCase().includes(s)) ||
           (d.buyer_names && d.buyer_names.toLowerCase().includes(s)) ||
           (d.item_names && d.item_names.toLowerCase().includes(s)) ||
           (d.style_names && d.style_names.toLowerCase().includes(s)) ||
@@ -130,6 +145,7 @@ export const challansApi = {
           currency: item.currency,
         };
       });
+      await enrichChallansWithMultiPiCloud(getSupabase(), data);
     }
     return data;
   },
@@ -167,6 +183,7 @@ export const challansApi = {
         order_number: item.order_number
       };
     });
+    await enrichChallansWithMultiPiCloud(supabase, challan);
     return challan;
   },
   create: async (rawData) => {
@@ -188,45 +205,8 @@ export const challansApi = {
       }
     }
 
-    let linkedPiId = data.piId || data.pi_id || null;
-
-    // Policy: If any item belongs to a specific active PI, automatically link this challan to that PI
-    if (!linkedPiId && data.items && data.items.length > 0) {
-      const itemIds = data.items.map(it => it.itemId || it.item_id).filter(Boolean);
-      if (itemIds.length > 0) {
-        try {
-          const { data: piItems, error: piiErr } = await supabase
-            .from('proforma_invoice_items')
-            .select('id, pi_id, item_id, proforma_invoices!inner(id, status)')
-            .in('item_id', itemIds)
-            .neq('proforma_invoices.status', 'CANCELLED')
-            .order('pi_id', { ascending: false });
-
-          if (!piiErr && piItems && piItems.length > 0) {
-            linkedPiId = piItems[0].pi_id;
-          }
-        } catch (err) {
-          console.warn('[challansApi] Error auto-detecting PI for challan items:', err.message);
-        }
-      }
-    }
-
-    let piItemMap = {};
-    if (linkedPiId) {
-      try {
-        const { data: pItems } = await supabase
-          .from('proforma_invoice_items')
-          .select('id, item_id')
-          .eq('pi_id', linkedPiId);
-        if (pItems) {
-          pItems.forEach(piIt => {
-            if (piIt.item_id) piItemMap[piIt.item_id] = piIt.id;
-          });
-        }
-      } catch (err) {
-        console.warn('[challansApi] Error fetching PI items for mapping:', err.message);
-      }
-    }
+    const explicitPiId = data.piId || data.pi_id || null;
+    const { primaryPiId: linkedPiId, affectedPiIds, resolvedItems } = await resolveMultiPiForItemsCloud(supabase, data.items, explicitPiId);
 
     // 1. Create challan (number allocated here, same format as the desktop app)
     const isSub = Boolean(data.isSubcontract || data.is_subcontract || /^SC-/i.test(data.challanNumber || ''));
@@ -264,10 +244,9 @@ export const challansApi = {
       challanNumber = await challansApi.getNextNumber({ subcontract: isSub });
     }
 
-    // 2. Create challan items
-    const challanItems = data.items.map(item => {
+    // 2. Create challan items with exact per-item pi_item_id
+    const challanItems = resolvedItems.map(item => {
       const itemId = item.itemId || item.item_id;
-      const piItem = item.piItemId || item.pi_item_id || piItemMap[itemId];
       const obj = {
         challan_id: challan.id,
         item_id: itemId,
@@ -275,30 +254,16 @@ export const challansApi = {
         unit: item.unit,
         notes: item.notes || null
       };
-      if (piItem) obj.pi_item_id = piItem;
-      if (linkedPiId) obj.received_quantity = 0;
+      if (item.resolvedPiItemId) obj.pi_item_id = item.resolvedPiItemId;
+      if (linkedPiId || affectedPiIds.length > 0) obj.received_quantity = 0;
       return obj;
     });
     const { error: itemsErr } = await supabase.from('challan_items').insert(challanItems);
     if (itemsErr) throw itemsErr;
 
-    // Update PI records
-    if (linkedPiId) {
-      try {
-        const { data: allLinked } = await supabase
-          .from('challans')
-          .select('id, challan_number')
-          .eq('pi_id', linkedPiId)
-          .eq('status', 'ACTIVE');
-        const ids = (allLinked || []).map(c => c.id);
-        const numbers = (allLinked || []).map(c => c.challan_number).join(', ');
-        await supabase
-          .from('proforma_invoices')
-          .update({ challan_ids: ids, challan_numbers: numbers, updated_at: new Date().toISOString() })
-          .eq('id', linkedPiId);
-      } catch (e) {
-        console.warn('[challansApi] Error updating PI challan records:', e.message);
-      }
+    // Sync all affected PIs (multi-PI aware)
+    if (affectedPiIds.length > 0) {
+      await syncAffectedPisCloud(supabase, affectedPiIds);
     }
 
     // 3. Update stock (simplified for web) and write stock transactions
@@ -389,6 +354,10 @@ export const challansApi = {
     }).eq('id', id);
 
     if (error) throw error;
+    const affectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
+    if (affectedPiIds.length > 0) {
+      await syncAffectedPisCloud(supabase, affectedPiIds);
+    }
     return { success: true, receivedStatus: finalStatus };
   },
   getPendingReceipt: async (filters = {}) => {

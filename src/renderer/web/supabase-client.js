@@ -66,3 +66,23 @@ export function isCloudEnabled() {
   return !!getSupabase();
 }
 
+export async function ensureRendererSupabase() {
+  const existing = getSupabase();
+  if (existing) return existing;
+  for (const cfgUrl of ['./config.json', '/config.json']) {
+    try {
+      const res = await fetch(cfgUrl);
+      if (res.ok) {
+        const cfg = await res.json();
+        if (cfg?.supabase_url && cfg?.supabase_key) {
+          sessionStorage.setItem('temp_supabase_url', cfg.supabase_url);
+          sessionStorage.setItem('temp_supabase_key', cfg.supabase_key);
+          return getSupabase();
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+

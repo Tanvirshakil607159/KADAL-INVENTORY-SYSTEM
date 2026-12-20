@@ -20,6 +20,11 @@ import {
   formatLeadingTrailingSpaceWarning,
   describeSpacePosition,
 } from '../../shared/order-style-purchase-validation.mjs';
+import { ensureRendererSupabase } from '../web/supabase-client';
+import {
+  computePiFulfillment,
+  fetchCandidateChallanItemsForPisCloud,
+} from '../../shared/multi-pi-reconciliation.mjs';
 
 export default function FinancePage() {
   const { addToast, user, showConfirm, currentPage, activeTabId } = useStore();
@@ -226,8 +231,33 @@ export default function FinancePage() {
       if (recRes?.success) setRecipients(recRes.data || []);
       else if (Array.isArray(recRes)) setRecipients(recRes);
 
-      if (finRes?.success) setRecords(finRes.data || []);
-      else if (Array.isArray(finRes)) setRecords(finRes);
+      let finList = finRes?.success ? (finRes.data || []) : (Array.isArray(finRes) ? finRes : []);
+      if (finList.length > 0 && !finList[0]?._multiPiReconciled) {
+        try {
+          const sb = await ensureRendererSupabase();
+          if (sb) {
+            const allPiLines = finList.flatMap(p => p.items || p.proforma_invoice_items || []);
+            const cis = await fetchCandidateChallanItemsForPisCloud(sb, allPiLines);
+            finList = finList.map(pi => {
+              const lines = pi.items || pi.proforma_invoice_items || [];
+              const recon = computePiFulfillment(pi, lines, cis);
+              return {
+                ...pi,
+                _multiPiReconciled: true,
+                total_ordered: recon.totalOrdered,
+                dispatched_quantity: recon.totalDispatched,
+                received_quantity: recon.totalReceived,
+                fulfillment_pct: recon.overallFulfillmentPct,
+                is_100_percent_received: recon.is100PercentReceived,
+                can_transfer_to_bill: recon.canTransferToBill,
+              };
+            });
+          }
+        } catch (err) {
+          console.warn('[FinancePage] Renderer multi-PI fallback skipped:', err?.message);
+        }
+      }
+      setRecords(finList);
 
       if (approvalsRes?.success && Array.isArray(approvalsRes.data)) {
         setPendingPiApprovalsCount(approvalsRes.data.filter(a => a.type === 'CREATE_PI' || a.type === 'UPDATE_PI').length);
@@ -548,7 +578,39 @@ export default function FinancePage() {
     setLoadingRecon(true);
     try {
       const res = await window.kadal.finance.getPiReconciliation(pi.id);
-      const data = res?.success ? res.data : (res?.data || res);
+      let data = res?.success ? res.data : (res?.data || res);
+      if (data && !data._multiPiReconciled) {
+        try {
+          const sb = await ensureRendererSupabase();
+          if (sb && data.pi) {
+            const piLines = data.pi.items || data.items || [];
+            const cis = await fetchCandidateChallanItemsForPisCloud(sb, piLines);
+            const challanById = new Map();
+            for (const ci of cis) {
+              if (ci.challans?.id) challanById.set(Number(ci.challans.id), ci.challans);
+            }
+            const recon = computePiFulfillment(data.pi, piLines, cis);
+            const challans = recon.matchedChallanIds
+              .map(cid => challanById.get(Number(cid)))
+              .filter(Boolean)
+              .sort((a, b) => new Date(b.challan_date || 0) - new Date(a.challan_date || 0));
+            data = {
+              _multiPiReconciled: true,
+              pi: data.pi,
+              items: recon.items,
+              challans,
+              totalOrdered: recon.totalOrdered,
+              totalDispatched: recon.totalDispatched,
+              totalReceived: recon.totalReceived,
+              overallFulfillmentPct: recon.overallFulfillmentPct,
+              is100PercentReceived: recon.is100PercentReceived,
+              canTransferToBill: recon.canTransferToBill,
+            };
+          }
+        } catch (err) {
+          console.warn('[FinancePage] Renderer reconciliation fallback skipped:', err?.message);
+        }
+      }
       setReconciliationData(data);
     } catch (e) {
       addToast('error', 'Failed to load reconciliation data');
@@ -1003,7 +1065,7 @@ export default function FinancePage() {
                 </div>
                 <div style={{ padding: '14px 18px', background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 10 }}>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>In Production / Dispatched</div>
-                  <div style={{ fontSize: 24, fontWeight: 700, color: '#6366f1' }}>{piStats.inProduction}</div>
+                  <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--primary)' }}>{piStats.inProduction}</div>
                 </div>
                 <div style={{ padding: '14px 18px', background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 10 }}>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>Ready to Bill (100% Received)</div>
@@ -1118,21 +1180,21 @@ export default function FinancePage() {
                               {isBilled ? (
                                 <span style={{ 
                                   display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 8px', 
-                                  borderRadius: 12, background: 'rgba(100,116,139,0.12)', color: '#475569', fontSize: 11, fontWeight: 600 
+                                  borderRadius: 12, background: 'rgba(100,116,139,0.12)', color: 'var(--text-secondary)', fontSize: 11, fontWeight: 600 
                                 }}>
                                   <CheckCircle size={12} /> Billed
                                 </span>
                               ) : isReadyToBill ? (
                                 <span style={{ 
                                   display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 8px', 
-                                  borderRadius: 12, background: 'rgba(16,185,129,0.15)', color: '#059669', fontSize: 11, fontWeight: 600 
+                                  borderRadius: 12, background: 'rgba(16,185,129,0.15)', color: 'var(--success)', fontSize: 11, fontWeight: 600 
                                 }}>
                                   <CheckCircle size={12} /> Ready to Bill
                                 </span>
                               ) : (
                                 <span style={{ 
                                   display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 8px', 
-                                  borderRadius: 12, background: 'rgba(99,102,241,0.1)', color: '#6366f1', fontSize: 11, fontWeight: 600 
+                                  borderRadius: 12, background: 'rgba(99,102,241,0.1)', color: 'var(--primary)', fontSize: 11, fontWeight: 600 
                                 }}>
                                   <Clock size={12} /> Production
                                 </span>
@@ -1288,7 +1350,7 @@ export default function FinancePage() {
                       <span style={{ 
                         fontSize: 10, padding: '1px 6px', borderRadius: 4, 
                         background: isPiNumberCustom ? 'rgba(16,185,129,0.12)' : 'rgba(99,102,241,0.12)', 
-                        color: isPiNumberCustom ? '#059669' : '#6366f1', 
+                        color: isPiNumberCustom ? 'var(--success)' : 'var(--primary)', 
                         fontWeight: 600 
                       }}>
                         {isPiNumberCustom ? 'User Defined' : 'Auto Generated'}
@@ -1484,7 +1546,7 @@ export default function FinancePage() {
                                   fontSize: 11, 
                                   fontWeight: 600, 
                                   background: 'rgba(59, 130, 246, 0.12)', 
-                                  color: '#3b82f6',
+                                  color: 'var(--primary)',
                                   border: '1px solid rgba(59, 130, 246, 0.25)',
                                   whiteSpace: 'nowrap',
                                   maxWidth: 180,
@@ -1503,7 +1565,7 @@ export default function FinancePage() {
                                     fontSize: 11, 
                                     fontWeight: 600, 
                                     background: 'rgba(16, 185, 129, 0.12)', 
-                                    color: '#10b981',
+                                    color: 'var(--success)',
                                     border: '1px solid rgba(16, 185, 129, 0.25)',
                                     whiteSpace: 'nowrap',
                                     maxWidth: 140,
@@ -1785,7 +1847,7 @@ export default function FinancePage() {
                               fontSize: 10,
                               fontWeight: 600,
                               background: p.status === 'BILLED' ? 'rgba(100,116,139,0.12)' : 'rgba(99,102,241,0.1)',
-                              color: p.status === 'BILLED' ? '#475569' : 'var(--primary)'
+                              color: p.status === 'BILLED' ? 'var(--text-secondary)' : 'var(--primary)'
                             }}>
                               {p.status === 'BILLED' ? 'Billed' : (p.is_100_percent_received ? 'Ready to Bill' : 'In Production')}
                             </span>
@@ -1880,7 +1942,7 @@ export default function FinancePage() {
                       </td>
                       <td style={{ padding: '12px 16px' }}>
                         {b.pi_number ? (
-                          <span style={{ padding: '2px 6px', borderRadius: 4, background: 'rgba(99,102,241,0.08)', color: '#6366f1', fontSize: 11, fontWeight: 600 }}>
+                          <span style={{ padding: '2px 6px', borderRadius: 4, background: 'rgba(99,102,241,0.08)', color: 'var(--primary)', fontSize: 11, fontWeight: 600 }}>
                             {b.pi_number}
                           </span>
                         ) : '-'}
@@ -1896,7 +1958,7 @@ export default function FinancePage() {
                       <td style={{ padding: '12px 16px', textAlign: 'center' }}>
                         <span style={{ 
                           display: 'inline-flex', padding: '3px 8px', borderRadius: 12, 
-                          background: 'rgba(16,185,129,0.12)', color: '#059669', fontSize: 11, fontWeight: 600 
+                          background: 'rgba(16,185,129,0.12)', color: 'var(--success)', fontSize: 11, fontWeight: 600 
                         }}>
                           Commercial Bill
                         </span>
@@ -2083,7 +2145,7 @@ export default function FinancePage() {
                               <span style={{ 
                                 padding: '2px 6px', borderRadius: 4, fontSize: 11, fontWeight: 600,
                                 background: c.received_status === 'RECEIVED' ? 'rgba(16,185,129,0.1)' : 'rgba(245,158,11,0.1)',
-                                color: c.received_status === 'RECEIVED' ? '#059669' : '#d97706'
+                                color: c.received_status === 'RECEIVED' ? 'var(--success)' : 'var(--warning)'
                               }}>
                                 {c.received_status || 'PENDING'}
                               </span>

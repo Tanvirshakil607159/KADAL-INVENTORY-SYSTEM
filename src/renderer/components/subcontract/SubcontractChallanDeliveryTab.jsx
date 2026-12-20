@@ -415,7 +415,7 @@ export default function SubcontractChallanDeliveryTab({ mode = 'challan', onData
                       <td style={{ fontSize: 12 }}>{ch.challan_date ? new Date(ch.challan_date).toLocaleDateString('en-GB') : '-'}</td>
                       <td style={{ fontWeight: 600 }}>{ch.receiver_name}</td>
                       <td className="text-mono">{ch.truck_number || '-'}</td>
-                      <td className="text-mono" style={{ fontSize: 12 }}>{ch.pi_number || (ch.pi_id ? `PI #${ch.pi_id}` : 'Standalone')}</td>
+                      <td className="text-mono" style={{ fontSize: 12 }}>{ch.pi_numbers_label || ch.pi_number || (ch.pi_id ? `PI #${ch.pi_id}` : 'Standalone')}</td>
                       <td className="text-right text-mono fw-bold">{ch.total_quantity || 0}</td>
                       <td>
                         <span className={`badge ${recSt === 'RECEIVED' ? 'badge-success' : recSt === 'PARTIAL' ? 'badge-warning' : 'badge-info'}`}>

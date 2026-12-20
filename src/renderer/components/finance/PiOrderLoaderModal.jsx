@@ -172,7 +172,7 @@ export default function PiOrderLoaderModal({
                   padding: '2px 8px',
                   borderRadius: 12,
                   background: 'rgba(59, 130, 246, 0.15)',
-                  color: '#3b82f6',
+                  color: 'var(--primary)',
                   border: '1px solid rgba(59, 130, 246, 0.3)'
                 }}
               >
@@ -356,7 +356,7 @@ export default function PiOrderLoaderModal({
                                     padding: '1px 6px',
                                     borderRadius: 4,
                                     background: 'rgba(16, 185, 129, 0.15)',
-                                    color: '#10b981',
+                                    color: 'var(--success)',
                                     border: '1px solid rgba(16, 185, 129, 0.3)',
                                     marginLeft: 8
                                   }}

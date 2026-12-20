@@ -6,6 +6,52 @@ const {
   stripSubcontractTags,
   matchesScope,
 } = require('../../../shared/subcontract-utils');
+const {
+  enrichChallansWithMultiPiCloud,
+  resolveMultiPiForItemsCloud,
+  getAffectedPiIdsForChallanCloud,
+  syncAffectedPisCloud,
+} = require('../../../shared/multi-pi-reconciliation');
+
+function getAffectedPiIdsSqlite(challanId) {
+  const pids = new Set();
+  const ch = dbPrepare('SELECT pi_id FROM challans WHERE id = ?').get(challanId);
+  if (ch?.pi_id) pids.add(Number(ch.pi_id));
+  const rows = dbPrepare(`
+    SELECT DISTINCT pii.pi_id
+    FROM challan_items ci
+    JOIN proforma_invoice_items pii ON (ci.pi_item_id = pii.id OR (ci.pi_item_id IS NULL AND ci.item_id = pii.item_id))
+    WHERE ci.challan_id = ?
+  `).all(challanId);
+  for (const r of rows) if (r.pi_id) pids.add(Number(r.pi_id));
+  return Array.from(pids);
+}
+
+async function syncAffectedPisSqlite(piIds = []) {
+  const FinanceRepo = require('./finance');
+  const unique = [...new Set((piIds || []).map(Number).filter(Boolean))];
+  for (const pid of unique) {
+    try {
+      const pi = dbPrepare('SELECT id, status, bill_number FROM proforma_invoices WHERE id = ?').get(pid);
+      if (!pi || pi.status === 'BILLED' || pi.status === 'CANCELLED' || pi.bill_number) continue;
+      const linkedChallans = dbPrepare(`
+        SELECT DISTINCT c.id, c.challan_number
+        FROM challans c
+        JOIN challan_items ci ON ci.challan_id = c.id
+        JOIN proforma_invoice_items pii ON (ci.pi_item_id = pii.id OR (ci.pi_item_id IS NULL AND ci.item_id = pii.item_id))
+        WHERE pii.pi_id = ? AND c.status = 'ACTIVE'
+        ORDER BY c.id ASC
+      `).all(pid);
+      const ids = linkedChallans.map(c => c.id);
+      const numbers = linkedChallans.map(c => c.challan_number).join(', ');
+      dbPrepare('UPDATE proforma_invoices SET challan_ids = ?, challan_numbers = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        .run(JSON.stringify(ids), numbers || null, pid);
+      await FinanceRepo.checkAndUpdatePiStatus(pid);
+    } catch (e) {
+      console.warn('[ChallansRepo] Error syncing SQLite PI:', e.message);
+    }
+  }
+}
 
 // Sequence part of "<prefix>-<yyyymmdd>-<seq>[-REJ]". Reading what follows the known head keeps
 // prefixes that themselves contain hyphens (e.g. "KA-CH") working.
@@ -58,26 +104,27 @@ const ChallansRepo = {
       let query = supabase.from('challans').select(`
         *,
         users!challans_created_by_fkey (full_name),
-        challan_items (quantity, items (name, buyer_name, style_name, order_number, purchase_no))
+        challan_items (id, item_id, pi_item_id, quantity, received_quantity, items (name, buyer_name, style_name, order_number, purchase_no))
       `).order('challan_date', { ascending: false }).limit(filters.limit || 2000);
 
       if (filters.status) query = query.eq('status', filters.status);
       if (filters.receivedStatus) query = query.eq('received_status', filters.receivedStatus);
-      if (filters.piId) query = query.eq('pi_id', filters.piId);
-      if (filters.onlyWithPi) query = query.not('pi_id', 'is', null);
       if (filters.dateFrom) query = query.gte('challan_date', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('challan_date', dayEndIso(filters.dateTo));
 
       const { data, error } = await query;
       if (error) throw error;
 
-      let result = data.map(c => {
+      await enrichChallansWithMultiPiCloud(supabase, data || []);
+
+      let result = (data || []).map(c => {
         const ci = c.challan_items || [];
         return normalizeChallanTruck({
           ...c,
           created_by_name: c.users?.full_name,
           item_count: ci.length,
           total_quantity: ci.reduce((sum, item) => sum + (item.quantity || 0), 0),
+          total_received_quantity: ci.reduce((sum, item) => sum + (Number(item.received_quantity) || 0), 0),
           item_names: ci.map(item => item.items?.name).filter(Boolean).join(', '),
           buyer_names: [...new Set(ci.map(item => item.items?.buyer_name).filter(Boolean))].join(', '),
           style_names: [...new Set(ci.map(item => item.items?.style_name).filter(Boolean))].join(', '),
@@ -85,6 +132,14 @@ const ChallansRepo = {
           purchase_nos: [...new Set(ci.map(item => item.items?.purchase_no).filter(Boolean))].join(', ')
         });
       }).filter(c => matchesScope(c.is_subcontract, filters));
+
+      if (filters.onlyWithPi) {
+        result = result.filter(c => c.pi_id != null || (Array.isArray(c.pi_ids) && c.pi_ids.length > 0));
+      }
+      if (filters.piId) {
+        const targetPid = Number(filters.piId);
+        result = result.filter(c => Number(c.pi_id) === targetPid || (Array.isArray(c.pi_ids) && c.pi_ids.includes(targetPid)));
+      }
 
       // In-memory filtering for deep joins
       if (filters.search || filters.styleName || filters.orderNumber || filters.purchaseNo || filters.buyerName) {
@@ -96,6 +151,8 @@ const ChallansRepo = {
             const matchSearch = c.challan_number?.toLowerCase().includes(s) || 
                                 c.receiver_name?.toLowerCase().includes(s) ||
                                 c.truck_number?.toLowerCase().includes(s) ||
+                                c.pi_numbers_label?.toLowerCase().includes(s) ||
+                                c.pi_number?.toLowerCase().includes(s) ||
                                 ci.some(item => item.items?.name?.toLowerCase().includes(s) || 
                                                 item.items?.style_name?.toLowerCase().includes(s) || 
                                                 item.items?.order_number?.toLowerCase().includes(s) || 
@@ -174,12 +231,18 @@ const ChallansRepo = {
       (SELECT GROUP_CONCAT(DISTINCT i.buyer_name) FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id) as buyer_names,
       (SELECT GROUP_CONCAT(DISTINCT i.style_name) FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id) as style_names,
       (SELECT GROUP_CONCAT(DISTINCT i.order_number) FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id) as order_numbers,
-      (SELECT GROUP_CONCAT(DISTINCT i.purchase_no) FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id) as purchase_nos
+      (SELECT GROUP_CONCAT(DISTINCT i.purchase_no) FROM challan_items ci JOIN items i ON ci.item_id = i.id WHERE ci.challan_id = c.id) as purchase_nos,
+      (SELECT GROUP_CONCAT(DISTINCT pi2.pi_number) FROM challan_items ci LEFT JOIN proforma_invoice_items pii ON ci.pi_item_id = pii.id LEFT JOIN proforma_invoices pi2 ON pii.pi_id = pi2.id WHERE ci.challan_id = c.id AND pi2.pi_number IS NOT NULL) as item_pi_numbers_csv
       FROM challans c 
       LEFT JOIN users u ON c.created_by = u.id 
       LEFT JOIN proforma_invoices pi ON c.pi_id = pi.id
       ${w} ORDER BY c.challan_date DESC LIMIT ${limit}`).all(...params)
-      .map(r => normalizeChallanTruck(r))
+      .map(r => {
+        const nums = [...new Set([r.pi_number, ...(r.item_pi_numbers_csv ? r.item_pi_numbers_csv.split(',') : [])].filter(Boolean))];
+        r.pi_numbers = nums;
+        r.pi_numbers_label = nums.join(', ');
+        return normalizeChallanTruck(r);
+      })
       .filter(c => matchesScope(c.is_subcontract, filters));
   },
 
@@ -316,7 +379,7 @@ const ChallansRepo = {
     const sql = `
       SELECT 
         ci.id as id, ci.challan_id, ci.quantity as shipped_quantity, ci.unit as unit,
-        c.challan_number as challan_number, c.challan_date as challan_date, c.receiver_name as receiver_name, c.status as status,
+        c.challan_number as challan_number, c.challan_date as challan_date, c.receiver_name as receiver_name, c.status as status, c.notes as challan_notes,
         u.full_name as created_by_name,
         i.name as item_name, i.id as item_id, i.item_code as item_code, i.style_name as style_name, i.order_number as order_number, i.purchase_no as purchase_no, i.order_quantity as order_quantity, i.size as size, i.color as color, i.buyer_name as buyer_name, i.unit_price as unit_price, i.currency as currency,
         cat.name as category_name,
@@ -330,10 +393,12 @@ const ChallansRepo = {
       ORDER BY c.challan_date DESC LIMIT ${Number(limitCount)}
     `;
     const results = dbPrepare(sql).all(...params);
-    return results.map(r => ({
-      ...r,
-      balance: (r.order_quantity || 0) - r.total_shipped
-    }));
+    return results
+      .filter(r => matchesScope(isSubcontractChallan({ challan_number: r.challan_number, notes: r.challan_notes }), filters))
+      .map(r => ({
+        ...r,
+        balance: (r.order_quantity || 0) - r.total_shipped
+      }));
   },
 
 
@@ -392,6 +457,7 @@ const ChallansRepo = {
             total_shipped
           };
         });
+        await enrichChallansWithMultiPiCloud(supabase, challan);
       }
 
       return normalizeChallanTruck(challan);
@@ -401,12 +467,18 @@ const ChallansRepo = {
     if (challan) {
       challan.items = dbPrepare(`
         SELECT ci.*, i.name as item_name, i.item_code, i.size, i.color, i.buyer_name, i.style_name, i.purchase_no, i.order_quantity, i.current_stock, i.order_number, i.unit_price, i.currency,
+        pii.pi_id as item_pi_id, pi2.pi_number as item_pi_number,
         (SELECT COALESCE(SUM(ci2.quantity), 0) FROM challan_items ci2 JOIN challans c2 ON ci2.challan_id = c2.id WHERE ci2.item_id = ci.item_id AND c2.status = 'ACTIVE') as total_shipped
         FROM challan_items ci 
         JOIN items i ON ci.item_id = i.id 
+        LEFT JOIN proforma_invoice_items pii ON ci.pi_item_id = pii.id
+        LEFT JOIN proforma_invoices pi2 ON pii.pi_id = pi2.id
         WHERE ci.challan_id = ? 
         ORDER BY ci.id
       `).all(challan.id);
+      const nums = [...new Set([challan.pi_number, ...challan.items.map(it => it.item_pi_number)].filter(Boolean))];
+      challan.pi_numbers = nums;
+      challan.pi_numbers_label = nums.join(', ');
     }
     return normalizeChallanTruck(challan);
   },
@@ -466,6 +538,7 @@ const ChallansRepo = {
             total_shipped
           };
         });
+        await enrichChallansWithMultiPiCloud(supabase, challan);
       }
 
       return normalizeChallanTruck(challan);
@@ -475,12 +548,18 @@ const ChallansRepo = {
     if (challan) {
       challan.items = dbPrepare(`
         SELECT ci.*, i.name as item_name, i.item_code, i.size, i.color, i.buyer_name, i.style_name, i.purchase_no, i.order_quantity, i.current_stock, i.order_number, i.unit_price, i.currency,
+        pii.pi_id as item_pi_id, pi2.pi_number as item_pi_number,
         (SELECT COALESCE(SUM(ci2.quantity), 0) FROM challan_items ci2 JOIN challans c2 ON ci2.challan_id = c2.id WHERE ci2.item_id = ci.item_id AND c2.status = 'ACTIVE') as total_shipped
         FROM challan_items ci 
         JOIN items i ON ci.item_id = i.id 
+        LEFT JOIN proforma_invoice_items pii ON ci.pi_item_id = pii.id
+        LEFT JOIN proforma_invoices pi2 ON pii.pi_id = pi2.id
         WHERE ci.challan_id = ? 
         ORDER BY ci.id
       `).all(id);
+      const nums = [...new Set([challan.pi_number, ...challan.items.map(it => it.item_pi_number)].filter(Boolean))];
+      challan.pi_numbers = nums;
+      challan.pi_numbers_label = nums.join(', ');
     }
     return normalizeChallanTruck(challan);
   },
@@ -503,44 +582,9 @@ const ChallansRepo = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
 
-      // Policy: If any item belongs to a specific active PI, automatically link this challan to that PI
-      if (!linkedPiId && items && items.length > 0) {
-        const itemIds = items.map(it => it.itemId || it.item_id).filter(Boolean);
-        if (itemIds.length > 0) {
-          try {
-            const { data: piItems, error: piiErr } = await supabase
-              .from('proforma_invoice_items')
-              .select('id, pi_id, item_id, proforma_invoices!inner(id, status)')
-              .in('item_id', itemIds)
-              .neq('proforma_invoices.status', 'CANCELLED')
-              .order('pi_id', { ascending: false });
-
-            if (!piiErr && piItems && piItems.length > 0) {
-              linkedPiId = piItems[0].pi_id;
-            }
-          } catch (err) {
-            console.warn('[ChallansRepo] Error auto-detecting PI for challan items:', err.message);
-          }
-        }
-      }
-
-      // If linkedPiId is set, fetch its PI items to auto-map missing pi_item_id on each item
-      let piItemMap = {};
-      if (linkedPiId) {
-        try {
-          const { data: pItems } = await supabase
-            .from('proforma_invoice_items')
-            .select('id, item_id')
-            .eq('pi_id', linkedPiId);
-          if (pItems) {
-            pItems.forEach(piIt => {
-              if (piIt.item_id) piItemMap[piIt.item_id] = piIt.id;
-            });
-          }
-        } catch (err) {
-          console.warn('[ChallansRepo] Error fetching PI items for mapping:', err.message);
-        }
-      }
+      // Resolve multi-PI item mappings across ALL active (non-CANCELLED) PIs
+      const { primaryPiId, affectedPiIds, resolvedItems } = await resolveMultiPiForItemsCloud(supabase, items, linkedPiId);
+      linkedPiId = primaryPiId;
 
       const insertObj = {
         challan_number: challanNumber,
@@ -573,7 +617,7 @@ const ChallansRepo = {
         challan = fallbackChallan;
       }
       
-      const challanItems = items.map(item => {
+      const challanItems = resolvedItems.map(item => {
         const itemId = item.itemId || item.item_id;
         const obj = {
           challan_id: challan.id,
@@ -582,9 +626,8 @@ const ChallansRepo = {
           unit: item.unit,
           notes: item.notes || null
         };
-        const piItem = item.piItemId || item.pi_item_id || piItemMap[itemId];
-        if (piItem) obj.pi_item_id = piItem;
-        if (linkedPiId) obj.received_quantity = 0;
+        if (item.resolvedPiItemId) obj.pi_item_id = item.resolvedPiItemId;
+        if (linkedPiId || affectedPiIds.length > 0) obj.received_quantity = 0;
         return obj;
       });
       
@@ -595,63 +638,56 @@ const ChallansRepo = {
         throw itemsError;
       }
       
-      if (linkedPiId) {
-        try {
-          const { data: allLinked } = await supabase
-            .from('challans')
-            .select('id, challan_number')
-            .eq('pi_id', linkedPiId)
-            .eq('status', 'ACTIVE');
-          const ids = (allLinked || []).map(c => c.id);
-          const numbers = (allLinked || []).map(c => c.challan_number).join(', ');
-          await supabase
-            .from('proforma_invoices')
-            .update({ challan_ids: ids, challan_numbers: numbers, updated_at: new Date().toISOString() })
-            .eq('id', linkedPiId);
-
-          const FinanceRepo = require('./finance');
-          await FinanceRepo.checkAndUpdatePiStatus(linkedPiId);
-        } catch (e) {
-          console.warn('[ChallansRepo] Error updating linked PI status:', e.message);
-        }
+      if (affectedPiIds.length > 0) {
+        await syncAffectedPisCloud(supabase, affectedPiIds);
       }
 
       return challan.id;
     }
 
-    // Policy: SQLite local mode auto-detect PI
-    if (!linkedPiId && items && items.length > 0) {
-      const itemIds = items.map(it => it.itemId || it.item_id).filter(Boolean);
-      if (itemIds.length > 0) {
-        try {
-          const placeholders = itemIds.map(() => '?').join(',');
-          const piRow = dbPrepare(`
-            SELECT pii.id as pi_item_id, pii.pi_id, pii.item_id 
-            FROM proforma_invoice_items pii 
-            JOIN proforma_invoices pi ON pii.pi_id = pi.id 
-            WHERE pii.item_id IN (${placeholders}) AND pi.status != 'CANCELLED'
-            ORDER BY pi.id DESC
-            LIMIT 1
-          `).get(...itemIds);
-          if (piRow) {
-            linkedPiId = piRow.pi_id;
-          }
-        } catch (err) {
-          console.warn('[ChallansRepo] Error auto-detecting SQLite PI for challan items:', err.message);
+    // Policy: SQLite local mode multi-PI resolution across all non-CANCELLED PIs
+    const localAffectedPiIds = new Set();
+    if (linkedPiId) localAffectedPiIds.add(Number(linkedPiId));
+    const localPiItemsByInvItem = new Map();
+    const itemIds = (items || []).map(it => Number(it.itemId || it.item_id)).filter(Boolean);
+    if (itemIds.length > 0) {
+      try {
+        const placeholders = itemIds.map(() => '?').join(',');
+        const piRows = dbPrepare(`
+          SELECT pii.id as pi_item_id, pii.pi_id, pii.item_id 
+          FROM proforma_invoice_items pii 
+          JOIN proforma_invoices pi ON pii.pi_id = pi.id 
+          WHERE pii.item_id IN (${placeholders}) AND pi.status != 'CANCELLED'
+          ORDER BY pi.id DESC
+        `).all(...itemIds);
+        for (const row of piRows) {
+          const k = Number(row.item_id);
+          if (!localPiItemsByInvItem.has(k)) localPiItemsByInvItem.set(k, []);
+          localPiItemsByInvItem.get(k).push(row);
         }
+      } catch (err) {
+        console.warn('[ChallansRepo] Error resolving SQLite PIs for challan items:', err.message);
       }
     }
 
-    let localPiItemMap = {};
-    if (linkedPiId) {
-      try {
-        const pItems = dbPrepare(`SELECT id, item_id FROM proforma_invoice_items WHERE pi_id = ?`).all(linkedPiId);
-        (pItems || []).forEach(piIt => {
-          if (piIt.item_id) localPiItemMap[piIt.item_id] = piIt.id;
-        });
-      } catch (err) {
-        console.warn('[ChallansRepo] Error fetching SQLite PI items for mapping:', err.message);
+    const resolvedSqliteItems = (items || []).map(item => {
+      const itemId = Number(item.itemId || item.item_id);
+      let piItemId = item.piItemId || item.pi_item_id || null;
+      const candidates = localPiItemsByInvItem.get(itemId) || [];
+      if (!piItemId && candidates.length > 0) {
+        const preferred = linkedPiId ? candidates.find(c => Number(c.pi_id) === Number(linkedPiId)) : null;
+        const chosen = preferred || candidates[0];
+        piItemId = chosen.pi_item_id;
+        localAffectedPiIds.add(Number(chosen.pi_id));
+      } else if (piItemId) {
+        const matchRow = candidates.find(c => Number(c.pi_item_id) === Number(piItemId));
+        if (matchRow) localAffectedPiIds.add(Number(matchRow.pi_id));
       }
+      return { ...item, resolvedPiItemId: piItemId };
+    });
+
+    if (!linkedPiId && localAffectedPiIds.size > 0) {
+      linkedPiId = Array.from(localAffectedPiIds)[0];
     }
 
     let r;
@@ -665,26 +701,15 @@ const ChallansRepo = {
       );
     }
     const challanId = r.lastInsertRowid;
-    for (const item of items) {
+    for (const item of resolvedSqliteItems) {
       const itemId = item.itemId || item.item_id;
-      const piItemId = item.piItemId || item.pi_item_id || localPiItemMap[itemId] || null;
       dbPrepare(`INSERT INTO challan_items (challan_id, item_id, quantity, unit, notes, pi_item_id, received_quantity) VALUES (?, ?, ?, ?, ?, ?, 0)`).run(
-        challanId, itemId, item.quantity, item.unit, item.notes||null, piItemId
+        challanId, itemId, item.quantity, item.unit, item.notes||null, item.resolvedPiItemId || null
       );
     }
 
-    if (linkedPiId) {
-      try {
-        const allLinked = dbPrepare("SELECT id, challan_number FROM challans WHERE pi_id = ? AND status = 'ACTIVE'").all(linkedPiId);
-        const ids = allLinked.map(c => c.id);
-        const numbers = allLinked.map(c => c.challan_number).join(', ');
-        dbPrepare('UPDATE proforma_invoices SET challan_ids = ?, challan_numbers = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(ids), numbers, linkedPiId);
-
-        const FinanceRepo = require('./finance');
-        await FinanceRepo.checkAndUpdatePiStatus(linkedPiId);
-      } catch (e) {
-        console.warn('[ChallansRepo] Error checking linked PI status:', e.message);
-      }
+    if (localAffectedPiIds.size > 0) {
+      await syncAffectedPisSqlite(Array.from(localAffectedPiIds));
     }
 
     return challanId;
@@ -763,6 +788,10 @@ const ChallansRepo = {
           received_notes: receivedNotes || null,
           updated_at: new Date().toISOString()
         }).eq('id', id);
+        const cloudAffectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
+        if (cloudAffectedPiIds.length > 0) {
+          await syncAffectedPisCloud(supabase, cloudAffectedPiIds);
+        }
       } catch (cloudErr) {
         console.warn('[ChallansRepo] Cloud receiveChallan failed:', cloudErr.message);
       }
@@ -780,15 +809,17 @@ const ChallansRepo = {
 
     // Determine overall received_status
     const updatedItems = dbPrepare(`SELECT quantity, received_quantity FROM challan_items WHERE challan_id = ?`).all(id);
-    let allFull = true;
-    let anyReceived = false;
-    for (const it of updatedItems) {
-      const q = Number(it.quantity) || 0;
-      const r = Number(it.received_quantity) || 0;
-      if (r < q) allFull = false;
-      if (r > 0) anyReceived = true;
+    if (updatedItems.length > 0) {
+      let allFull = true;
+      let anyReceived = false;
+      for (const it of updatedItems) {
+        const q = Number(it.quantity) || 0;
+        const r = Number(it.received_quantity) || 0;
+        if (r < q) allFull = false;
+        if (r > 0) anyReceived = true;
+      }
+      finalStatus = allFull ? 'RECEIVED' : (anyReceived ? 'PARTIAL' : 'PENDING');
     }
-    finalStatus = allFull ? 'RECEIVED' : (anyReceived ? 'PARTIAL' : 'PENDING');
 
     dbPrepare(`
       UPDATE challans 
@@ -796,15 +827,10 @@ const ChallansRepo = {
       WHERE id = ?
     `).run(finalStatus, dateVal, receivedBy || 'Recipient', receivedNotes || null, id);
 
-    // If linked to a PI, automatically check if PI is 100% fulfilled
-    const ch = dbPrepare(`SELECT pi_id FROM challans WHERE id = ?`).get(id);
-    if (ch && ch.pi_id) {
-      try {
-        const FinanceRepo = require('./finance');
-        await FinanceRepo.checkAndUpdatePiStatus(ch.pi_id);
-      } catch (e) {
-        console.warn('[ChallansRepo] Error checking linked PI status:', e.message);
-      }
+    // Sync all affected PIs (multi-PI aware)
+    const sqliteAffectedPiIds = getAffectedPiIdsSqlite(id);
+    if (sqliteAffectedPiIds.length > 0) {
+      await syncAffectedPisSqlite(sqliteAffectedPiIds);
     }
 
     return { success: true, receivedStatus: finalStatus };
@@ -813,7 +839,7 @@ const ChallansRepo = {
   async cancel(id, cancelledBy, reason) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      const { data: ch } = await supabase.from('challans').select('pi_id').eq('id', id).maybeSingle();
+      const affectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
       // .select() returns the rows actually changed, so a second (racing) cancel reports 0
       const { data: updatedRows, error } = await supabase.from('challans')
         .update({ status: 'CANCELLED', cancelled_by: cancelledBy, cancel_reason: reason, updated_at: new Date().toISOString() })
@@ -824,34 +850,16 @@ const ChallansRepo = {
       const changes = (updatedRows || []).length;
       if (changes === 0) return { changes: 0 };
 
-      if (ch?.pi_id) {
-        try {
-          const { data: allLinked } = await supabase.from('challans').select('id, challan_number').eq('pi_id', ch.pi_id).eq('status', 'ACTIVE');
-          const ids = (allLinked || []).map(c => c.id);
-          const numbers = (allLinked || []).map(c => c.challan_number).join(', ');
-          await supabase.from('proforma_invoices').update({ challan_ids: ids, challan_numbers: numbers, updated_at: new Date().toISOString() }).eq('id', ch.pi_id);
-          const FinanceRepo = require('./finance');
-          await FinanceRepo.checkAndUpdatePiStatus(ch.pi_id);
-        } catch (e) {
-          console.warn('[ChallansRepo] Error updating PI after challan cancel:', e.message);
-        }
+      if (affectedPiIds.length > 0) {
+        await syncAffectedPisCloud(supabase, affectedPiIds);
       }
       return { changes };
     }
 
-    const ch = dbPrepare('SELECT pi_id FROM challans WHERE id = ?').get(id);
+    const affectedPiIds = getAffectedPiIdsSqlite(id);
     const result = dbPrepare(`UPDATE challans SET status = 'CANCELLED', cancelled_by = ?, cancel_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'ACTIVE'`).run(cancelledBy, reason, id);
-    if (ch?.pi_id) {
-      try {
-        const allLinked = dbPrepare("SELECT id, challan_number FROM challans WHERE pi_id = ? AND status = 'ACTIVE'").all(ch.pi_id);
-        const ids = allLinked.map(c => c.id);
-        const numbers = allLinked.map(c => c.challan_number).join(', ');
-        dbPrepare('UPDATE proforma_invoices SET challan_ids = ?, challan_numbers = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(ids), numbers, ch.pi_id);
-        const FinanceRepo = require('./finance');
-        await FinanceRepo.checkAndUpdatePiStatus(ch.pi_id);
-      } catch (e) {
-        console.warn('[ChallansRepo] Error updating PI after SQLite challan cancel:', e.message);
-      }
+    if (affectedPiIds.length > 0) {
+      await syncAffectedPisSqlite(affectedPiIds);
     }
     return result;
   },
@@ -911,35 +919,39 @@ const ChallansRepo = {
     return finalNumber;
   },
 
-  async getTodayCount() {
+  async getTodayCount(filters = {}) {
     if (isCloudEnabled()) {
       const today = require('../../utils/date-range').todayLocal();
-      const { count, error } = await getSupabase()
+      const { data, error } = await getSupabase()
         .from('challans')
-        .select('*', { count: 'exact', head: true })
+        .select('id, challan_number, notes')
         .gte('challan_date', dayStartIso(today))
         .lte('challan_date', dayEndIso(today));
       if (error) throw error;
-      return count || 0;
+      return (data || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
     }
     const todayLocal = require('../../utils/date-range').todayLocal();
-    const r = dbPrepare(`SELECT COUNT(*) as count FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).get(dayStartSql(todayLocal), dayEndSql(todayLocal));
-    return r ? r.count : 0;
+    const rows = dbPrepare(`SELECT id, challan_number, notes FROM challans WHERE datetime(challan_date) >= ? AND datetime(challan_date) <= ?`).all(dayStartSql(todayLocal), dayEndSql(todayLocal));
+    return rows.filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
   },
 
-  async getRecent(limit = 10) {
+  async getRecent(limit = 10, filters = {}) {
     if (isCloudEnabled()) {
       const { data, error } = await getSupabase().from('challans').select(`
         *, users!challans_created_by_fkey (full_name), challan_items(id)
-      `).order('created_at', { ascending: false }).limit(limit);
+      `).order('created_at', { ascending: false }).limit(Math.max(limit * 4, 50));
       if (error) throw error;
-      return data.map(c => ({
-        ...c,
-        created_by_name: c.users?.full_name,
-        item_count: (c.challan_items || []).length
-      }));
+      return (data || [])
+        .filter(c => matchesScope(isSubcontractChallan(c), filters))
+        .slice(0, limit)
+        .map(c => ({
+          ...c,
+          created_by_name: c.users?.full_name,
+          item_count: (c.challan_items || []).length
+        }));
     }
-    return dbPrepare(`SELECT c.*, u.full_name as created_by_name, (SELECT COUNT(*) FROM challan_items ci WHERE ci.challan_id = c.id) as item_count FROM challans c LEFT JOIN users u ON c.created_by = u.id ORDER BY c.created_at DESC LIMIT ?`).all(limit);
+    const rows = dbPrepare(`SELECT c.*, u.full_name as created_by_name, (SELECT COUNT(*) FROM challan_items ci WHERE ci.challan_id = c.id) as item_count FROM challans c LEFT JOIN users u ON c.created_by = u.id ORDER BY c.created_at DESC LIMIT ?`).all(Math.max(limit * 4, 50));
+    return rows.filter(c => matchesScope(isSubcontractChallan(c), filters)).slice(0, limit);
   },
 
   async getWaitingForGatePassCount() {
@@ -1139,28 +1151,19 @@ const ChallansRepo = {
   async delete(id) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      const { data: ch } = await supabase.from('challans').select('pi_id').eq('id', id).maybeSingle();
+      const affectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
       await supabase.from('stock_transactions').delete().eq('challan_id', id);
       await supabase.from('challan_items').delete().eq('challan_id', id);
       const { error } = await supabase.from('challans').delete().eq('id', id);
       if (error) throw error;
 
-      if (ch?.pi_id) {
-        try {
-          const { data: allLinked } = await supabase.from('challans').select('id, challan_number').eq('pi_id', ch.pi_id).eq('status', 'ACTIVE');
-          const ids = (allLinked || []).map(c => c.id);
-          const numbers = (allLinked || []).map(c => c.challan_number).join(', ');
-          await supabase.from('proforma_invoices').update({ challan_ids: ids, challan_numbers: numbers, updated_at: new Date().toISOString() }).eq('id', ch.pi_id);
-          const FinanceRepo = require('./finance');
-          await FinanceRepo.checkAndUpdatePiStatus(ch.pi_id);
-        } catch (e) {
-          console.warn('[ChallansRepo] Error updating PI after challan delete:', e.message);
-        }
+      if (affectedPiIds.length > 0) {
+        await syncAffectedPisCloud(supabase, affectedPiIds);
       }
       return true;
     }
 
-    const ch = dbPrepare('SELECT pi_id FROM challans WHERE id = ?').get(id);
+    const affectedPiIds = getAffectedPiIdsSqlite(id);
     const db = require('../connection').getDb();
     db.run('DELETE FROM stock_transactions WHERE challan_id = ?', [id]);
     db.run('UPDATE proforma_invoice_items SET challan_id = NULL WHERE challan_id = ?', [id]);
@@ -1168,17 +1171,8 @@ const ChallansRepo = {
     db.run('DELETE FROM challans WHERE id = ?', [id]);
     require('../connection').saveDatabase();
 
-    if (ch?.pi_id) {
-      try {
-        const allLinked = dbPrepare("SELECT id, challan_number FROM challans WHERE pi_id = ? AND status = 'ACTIVE'").all(ch.pi_id);
-        const ids = allLinked.map(c => c.id);
-        const numbers = allLinked.map(c => c.challan_number).join(', ');
-        dbPrepare('UPDATE proforma_invoices SET challan_ids = ?, challan_numbers = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(ids), numbers, ch.pi_id);
-        const FinanceRepo = require('./finance');
-        await FinanceRepo.checkAndUpdatePiStatus(ch.pi_id);
-      } catch (e) {
-        console.warn('[ChallansRepo] Error updating PI after SQLite challan delete:', e.message);
-      }
+    if (affectedPiIds.length > 0) {
+      await syncAffectedPisSqlite(affectedPiIds);
     }
     return true;
   }

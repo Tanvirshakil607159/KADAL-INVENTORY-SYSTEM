@@ -398,7 +398,7 @@ function registerIpcHandlers() {
     'reports:stockReport', 'reports:movementReport', 'reports:monthlyStockMovementReport', 'reports:lowStockReport',
     'reports:challanHistory', 'reports:detailedChallanHistory',
     'reports:dailySummary', 'reports:monthlySummary', 'reports:exportExcel', 'reports:exportPdf',
-    'reports:auditReport'
+    'reports:auditReport', 'reports:subcontractReport'
   ];
   
   reportChannels.forEach(channel => ipcMain.removeHandler(channel));
@@ -414,6 +414,7 @@ function registerIpcHandlers() {
   ipcMain.handle('reports:monthlySummary', wrapHandler((year, month) => ReportService.monthlySummary(year, month)));
 
   ipcMain.handle('reports:auditReport', wrapHandler((filters) => ReportService.auditReport(filters)));
+  ipcMain.handle('reports:subcontractReport', wrapHandler((filters) => ReportService.subcontractReport(filters)));
 
   // Helper: compute delivery summary for dailyDelivery / monthlyReport / itemDeliverySummary / categoryDeliverySummary
   function buildDeliverySummary(data, type) {
@@ -475,6 +476,32 @@ function registerIpcHandlers() {
 
   function buildMonthlyMovementExportOptions(type, data, baseOptions) {
     const opts = { ...baseOptions };
+    if (type === 'subcontract' || type === 'subcontractPis') {
+      opts.orientation = 'landscape';
+      const rows = Array.isArray(data) ? data : [];
+      if (type === 'subcontract' && rows.length > 0) {
+        const sumOrderOrIn = rows.reduce((s, r) => s + (Number(r.intake_or_order_qty) || 0), 0);
+        const sumIssOrProd = rows.reduce((s, r) => s + (r.subcontract_role === 'RAW' ? (Number(r.issued_qty) || 0) : (Number(r.produced_qty) || 0)), 0);
+        const sumStock = rows.reduce((s, r) => s + (Number(r.current_stock) || 0), 0);
+        const sumDisp = rows.reduce((s, r) => s + (Number(r.dispatched_qty) || 0), 0);
+        const sumRecv = rows.reduce((s, r) => s + (Number(r.received_qty) || 0), 0);
+        const sumBal = rows.reduce((s, r) => s + (Number(r.balance_qty) || 0), 0);
+        opts.footerRow = [
+          { text: 'TOTAL', colSpan: 7, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          {}, {}, {}, {}, {}, {},
+          { text: sumOrderOrIn.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: sumIssOrProd.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: sumStock.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: sumDisp.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: sumRecv.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: sumBal.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: '', fillColor: '#f0f0f0' },
+          { text: '', fillColor: '#f0f0f0' },
+          { text: '', fillColor: '#f0f0f0' },
+        ];
+      }
+      return opts;
+    }
     if (type !== 'monthlyStockMovement') return opts;
 
     const rows = Array.isArray(data) ? data : [];
@@ -1272,6 +1299,40 @@ function getReportColumns(type) {
         { key: 'conversion_rate', label: 'Conversion Rate', width: 55, align: 'right', format: (v, r) => (r.converted_from_usd || r.currency === 'USD') && r.conversion_rate ? `৳${Number(r.conversion_rate).toFixed(2)}` : '-' },
         { key: 'outstanding_value', label: 'Outstanding Value', width: 65, align: 'right', format: (v, r) => `${r.currency === 'USD' ? '$' : '৳'}${Number(v || 0).toFixed(2)}` },
       ];
+    case 'subcontract':
+      return [
+        { key: 'item_code', label: 'SC Code', width: 46 },
+        { key: 'role_label', label: 'Type', width: 56 },
+        { key: 'client_ref_col', label: 'Client / Ref', width: 72, format: (v, r) => [r.client_name, r.client_ref].filter(Boolean).join(' • ') || '-' },
+        { key: 'item_name', label: 'Item Name', width: '*' },
+        { key: 'size_color', label: 'Size / Color', width: 48, format: (v) => v || '-' },
+        { key: 'order_style_po', label: 'Order / Style / PO', width: 88, format: (v, r) => [r.order_number, r.style_name, r.purchase_no].filter(Boolean).join(' / ') || '-' },
+        { key: 'buyer_name', label: 'Buyer', width: 46, format: (v) => v || '-' },
+        { key: 'intake_or_order_qty', label: 'In / Order', width: 40, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'issued_or_prod', label: 'Iss / Prod', width: 40, align: 'right', format: (v, r) => Number((r.subcontract_role === 'RAW' ? r.issued_qty : r.produced_qty) || 0).toLocaleString() },
+        { key: 'current_stock', label: 'In Stock', width: 38, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'dispatched_qty', label: 'Challan', width: 38, align: 'right', format: (v, r) => r.subcontract_role === 'RAW' ? '-' : Number(v || 0).toLocaleString() },
+        { key: 'received_qty', label: 'Recv Qty', width: 38, align: 'right', format: (v, r) => r.subcontract_role === 'RAW' ? '-' : Number(v || 0).toLocaleString() },
+        { key: 'balance_qty', label: 'Balance', width: 38, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'docs_col', label: 'PI / Challan / GP / Bill', width: 82, format: (v, r) => [r.pi_numbers, r.challan_numbers, r.gate_pass_numbers, r.bill_numbers].filter(Boolean).join(' | ') || '-' },
+        { key: 'billing_status', label: 'Status', width: 48 },
+        { key: 'total_value', label: 'Value', width: 50, align: 'right', format: (v, r) => Number(v || 0) > 0 ? `${r.currency === 'USD' ? '$' : '৳'}${Number(v || 0).toFixed(2)}` : '-' },
+      ];
+    case 'subcontractPis':
+      return [
+        { key: 'pi_number', label: 'SC PI Number', width: 85 },
+        { key: 'pi_date', label: 'PI Date', width: 52, format: (v) => v ? new Date(v).toLocaleDateString('en-GB') : '-' },
+        { key: 'applicant_name', label: 'Client / Applicant', width: '*' },
+        { key: 'buyer_name', label: 'Buyer', width: 65, format: (v) => v || '-' },
+        { key: 'total_quantity', label: 'Order Qty', width: 52, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'dispatched_qty', label: 'Dispatched', width: 52, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'received_qty', label: 'Received', width: 52, align: 'right', format: (v) => Number(v || 0).toLocaleString() },
+        { key: 'fulfillment_pct', label: 'Recv %', width: 42, align: 'right', format: (v) => `${Number(v || 0)}%` },
+        { key: 'challan_numbers', label: 'Challans', width: 80, format: (v) => v || '-' },
+        { key: 'bill_number', label: 'Commercial Bill', width: 85, format: (v) => v || '-' },
+        { key: 'status', label: 'Status', width: 58 },
+        { key: 'total_amount', label: 'Total Value', width: 62, align: 'right', format: (v, r) => `${r.currency === 'USD' ? '$' : '৳'}${Number(v || 0).toFixed(2)}` },
+      ];
     default:
       return [];
   }
@@ -1299,6 +1360,8 @@ function getReportTitle(type) {
     case 'auditRawMaterial': return 'Audit Report - Raw Material In Hand';
     case 'auditFinishedGoods': return 'Audit Report - Finished Goods In Hand';
     case 'auditWorkingProcess': return 'Audit Report - Working Process In Hand';
+    case 'subcontract': return 'Subcontract Lifecycle Report';
+    case 'subcontractPis': return 'Subcontract PI & Commercial Bill Summary';
     default: return 'Report';
   }
 }

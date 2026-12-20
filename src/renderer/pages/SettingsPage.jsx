@@ -68,8 +68,8 @@ function AppearanceSettings() {
       <h3 id="appearance-title">Appearance</h3>
       <p className="text-secondary">Choose how KADAL looks. Your choice is saved automatically on this device.</p>
       <div className="theme-options" role="group" aria-label="Color mode">
-        {[{ value: 'dark', label: 'Dark Mode', description: 'Graphite panels with soft violet reflections.', Icon: Moon },
-          { value: 'light', label: 'Light Mode', description: 'Dim off-white surfaces and frosted silver panels.', Icon: Sun }].map(({ value, label, description, Icon }) => (
+        {[{ value: 'dark', label: 'Dark Mode', description: 'Deep blue night wallpaper behind smoked glass.', Icon: Moon },
+          { value: 'light', label: 'Light Mode', description: 'Bright blue wallpaper behind clear frosted glass.', Icon: Sun }].map(({ value, label, description, Icon }) => (
           <button key={value} type="button" className={`theme-option ${theme === value ? 'selected' : ''}`}
             aria-pressed={theme === value} onClick={() => setTheme(value)}>
             <span className={`theme-preview theme-preview-${value}`} aria-hidden="true">
