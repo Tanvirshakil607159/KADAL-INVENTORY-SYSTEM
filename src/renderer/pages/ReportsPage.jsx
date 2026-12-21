@@ -354,6 +354,8 @@ export default function ReportsPage() {
           catItemMap[key] = {
             category_name: catName,
             item_name: itemName,
+            size_set: new Set(),
+            unit_set: new Set(),
             unit_price: unitPrice,
             currency,
             total_delivered: 0,
@@ -361,19 +363,29 @@ export default function ReportsPage() {
             total_value_usd: 0,
           };
         }
+        const sz = (r.size || '').trim();
+        if (sz && sz.toUpperCase() !== 'N/A') catItemMap[key].size_set.add(sz);
+        const un = (r.unit || '').trim().toUpperCase();
+        if (un) catItemMap[key].unit_set.add(un);
         const qty = Number(r.shipped_quantity) || 0;
         const val = qty * unitPrice;
         catItemMap[key].total_delivered += qty;
         if (currency === 'USD') catItemMap[key].total_value_usd += val;
         else catItemMap[key].total_value_bdt += val;
       });
-      return Object.values(catItemMap).sort((a, b) => {
-        const cmpCat = (a.category_name || '').localeCompare(b.category_name || '');
-        if (cmpCat !== 0) return cmpCat;
-        const cmpItem = (a.item_name || '').localeCompare(b.item_name || '');
-        if (cmpItem !== 0) return cmpItem;
-        return (a.unit_price || 0) - (b.unit_price || 0);
-      });
+      return Object.values(catItemMap)
+        .map(({ size_set, unit_set, ...rest }) => ({
+          ...rest,
+          size: size_set.size > 0 ? Array.from(size_set).join(', ') : '-',
+          unit: unit_set.size > 0 ? Array.from(unit_set).join(', ') : '-',
+        }))
+        .sort((a, b) => {
+          const cmpCat = (a.category_name || '').localeCompare(b.category_name || '');
+          if (cmpCat !== 0) return cmpCat;
+          const cmpItem = (a.item_name || '').localeCompare(b.item_name || '');
+          if (cmpItem !== 0) return cmpItem;
+          return (a.unit_price || 0) - (b.unit_price || 0);
+        });
     }
 
     return data;
@@ -1128,6 +1140,8 @@ export default function ReportsPage() {
                   <th>SL No.</th>
                   <SortHeader label="Category Name" field="category_name" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Item Name" field="item_name" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Size" field="size" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Unit" field="unit" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Total Delivered" field="total_delivered" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Unit Price" field="unit_price" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Total Value (BDT)" field="total_value_bdt" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
@@ -1141,6 +1155,8 @@ export default function ReportsPage() {
                     <td>{slNo}</td>
                     <td style={{ fontWeight: 600 }}>{r.category_name}</td>
                     <td style={{ fontWeight: 600 }}>{r.item_name || '-'}</td>
+                    <td className="text-muted">{r.size || '-'}</td>
+                    <td className="text-muted">{r.unit || '-'}</td>
                     <td className="text-right text-mono fw-bold text-success">{r.total_delivered.toLocaleString()}</td>
                     <td className="text-right text-mono">
                       {r.currency === 'USD' ? '$' : '৳'}{Number(r.unit_price || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
@@ -1152,7 +1168,7 @@ export default function ReportsPage() {
               })}</tbody>
               <tfoot>
                 <tr style={{ fontWeight: 700, background: 'var(--card-bg)' }}>
-                  <td colSpan={3} style={{ textAlign: 'right' }}>Grand Total:</td>
+                  <td colSpan={5} style={{ textAlign: 'right' }}>Grand Total:</td>
                   <td className="text-right text-mono">{sumTotalQty.toLocaleString()}</td>
                   <td></td>
                   <td className="text-right text-mono fw-bold">{sumTotalBDT > 0 ? fmtBDT2(sumTotalBDT) : '-'}</td>

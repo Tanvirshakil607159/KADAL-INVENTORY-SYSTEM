@@ -54,10 +54,10 @@ async function init() {
 
   ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
-      <WindowControls />
       <ErrorBoundary>
         <App />
       </ErrorBoundary>
+      <WindowControls />
     </React.StrictMode>
   );
 }

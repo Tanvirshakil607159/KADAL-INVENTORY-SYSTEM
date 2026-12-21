@@ -538,7 +538,9 @@ function registerIpcHandlers() {
         const fmtBDT = (v) => `৳${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         const fmtUSD = (v) => `$${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         excelOptions.footerRow = [
-          { text: 'Grand Total:', colSpan: 3, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: 'Grand Total:', colSpan: 5, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          {},
+          {},
           {},
           {},
           { text: summary.totalQty.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
@@ -566,7 +568,9 @@ function registerIpcHandlers() {
         const fmtBDT = (v) => `৳${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         const fmtUSD = (v) => `$${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         pdfOptions.footerRow = [
-          { text: 'Grand Total:', colSpan: 3, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: 'Grand Total:', colSpan: 5, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          {},
+          {},
           {},
           {},
           { text: summary.totalQty.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
@@ -1127,13 +1131,15 @@ function getReportColumns(type) {
       ];
     case 'categoryDeliverySummary':
       return [
-        { key: 'sl_no', label: 'SL', width: 25, format: (v, r, i) => i + 1 },
-        { key: 'category_name', label: 'Category Name', width: 75, format: (v, r) => r.category_name || '-' },
+        { key: 'sl_no', label: 'SL', width: 24, format: (v, r, i) => i + 1 },
+        { key: 'category_name', label: 'Category Name', width: 68, format: (v, r) => r.category_name || '-' },
         { key: 'item_name', label: 'Item Name', width: '*', format: (v, r) => r.item_name || '-' },
-        { key: 'total_delivered', label: 'Total Delivered', width: 55, align: 'right', format: (v, r) => Number(r.total_delivered ?? 0).toLocaleString() },
-        { key: 'unit_price', label: 'Unit Price', width: 52, align: 'right', format: (v, r) => `${r.currency === 'USD' ? '$' : '৳'}${Number(r.unit_price || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` },
-        { key: 'total_value_bdt', label: 'Total Value (BDT)', width: 70, align: 'right', format: (v, r) => r.total_value_bdt > 0 ? `৳${Number(r.total_value_bdt).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
-        { key: 'total_value_usd', label: 'Total Value (USD)', width: 70, align: 'right', format: (v, r) => r.total_value_usd > 0 ? `$${Number(r.total_value_usd).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
+        { key: 'size', label: 'Size', width: 42, format: (v, r) => r.size || '-' },
+        { key: 'unit', label: 'Unit', width: 34, align: 'center', format: (v, r) => r.unit || '-' },
+        { key: 'total_delivered', label: 'Total Delivered', width: 52, align: 'right', format: (v, r) => Number(r.total_delivered ?? 0).toLocaleString() },
+        { key: 'unit_price', label: 'Unit Price', width: 48, align: 'right', format: (v, r) => `${r.currency === 'USD' ? '$' : '৳'}${Number(r.unit_price || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` },
+        { key: 'total_value_bdt', label: 'Total Value (BDT)', width: 64, align: 'right', format: (v, r) => r.total_value_bdt > 0 ? `৳${Number(r.total_value_bdt).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
+        { key: 'total_value_usd', label: 'Total Value (USD)', width: 64, align: 'right', format: (v, r) => r.total_value_usd > 0 ? `$${Number(r.total_value_usd).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
       ];
 
     case 'movementDetail':
