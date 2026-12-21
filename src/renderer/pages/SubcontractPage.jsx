@@ -9,6 +9,10 @@ import SubcontractIssueProductionTab from '../components/subcontract/Subcontract
 import SubcontractChallanDeliveryTab from '../components/subcontract/SubcontractChallanDeliveryTab';
 import SubcontractGatePassBillTab from '../components/subcontract/SubcontractGatePassBillTab';
 import SubcontractReportView from '../components/subcontract/SubcontractReportView';
+import IssuePage from './IssuePage';
+import ChallanPage from './ChallanPage';
+import ChallanHistoryPage from './ChallanHistoryPage';
+import GatePassPage from './GatePassPage';
 
 const STAGES = [
   { id: 'inventory', step: 1, label: 'Client Raw & Inventory', short: 'Inventory', icon: Package },
@@ -24,6 +28,7 @@ const STAGES = [
 
 export default function SubcontractPage() {
   const [activeStage, setActiveStage] = useState('inventory');
+  const [challanSubTab, setChallanSubTab] = useState('create'); // 'create' | 'history'
   const [counts, setCounts] = useState({
     rawItems: 0,
     productItems: 0,
@@ -155,19 +160,47 @@ export default function SubcontractPage() {
         <SubcontractPiTab onDataChanged={refreshCounts} onJumpToStage={setActiveStage} />
       )}
       {activeStage === 'issue' && (
-        <SubcontractIssueProductionTab key="sc-issue" mode="issue" onDataChanged={refreshCounts} onJumpToStage={setActiveStage} />
+        <IssuePage subcontract={true} />
       )}
       {activeStage === 'production' && (
         <SubcontractIssueProductionTab key="sc-production" mode="production" onDataChanged={refreshCounts} onJumpToStage={setActiveStage} />
       )}
       {activeStage === 'challan' && (
-        <SubcontractChallanDeliveryTab key="sc-challan" mode="challan" onDataChanged={refreshCounts} onJumpToStage={setActiveStage} />
+        <div>
+          <div className="tabs" style={{ marginBottom: 14 }}>
+            <button
+              type="button"
+              className={`tab ${challanSubTab === 'create' ? 'active' : ''}`}
+              onClick={() => setChallanSubTab('create')}
+            >
+              Create Challan
+            </button>
+            <button
+              type="button"
+              className={`tab ${challanSubTab === 'history' ? 'active' : ''}`}
+              onClick={() => setChallanSubTab('history')}
+            >
+              Challan History
+            </button>
+          </div>
+          {challanSubTab === 'create' ? (
+            <ChallanPage
+              subcontract={true}
+              onCreated={() => {
+                refreshCounts();
+                setChallanSubTab('history');
+              }}
+            />
+          ) : (
+            <ChallanHistoryPage subcontract={true} />
+          )}
+        </div>
       )}
       {activeStage === 'delivery' && (
         <SubcontractChallanDeliveryTab key="sc-delivery" mode="delivery" onDataChanged={refreshCounts} onJumpToStage={setActiveStage} />
       )}
       {activeStage === 'gate-pass' && (
-        <SubcontractGatePassBillTab key="sc-gp" mode="gate-pass" onDataChanged={refreshCounts} />
+        <GatePassPage subcontract={true} />
       )}
       {activeStage === 'bill' && (
         <SubcontractGatePassBillTab key="sc-bill" mode="bill" onDataChanged={refreshCounts} />

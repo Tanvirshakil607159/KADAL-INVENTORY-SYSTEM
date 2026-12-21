@@ -2,9 +2,10 @@ import React, { useState, useEffect } from 'react';
 import useStore from '../store/useStore';
 import { Search, Plus, Trash2, Printer, FileText, Package, Box, Truck } from 'lucide-react';
 
-export default function GatePassPage() {
+export default function GatePassPage({ subcontract = false }) {
   const { addToast, user, showConfirm } = useStore();
-  const canEdit = user?.permissions?.challan === 'rw';
+  const isAdmin = ['Super Admin', 'Admin'].includes(user?.roleName || user?.role_name);
+  const canEdit = isAdmin || (subcontract ? (user?.permissions?.subcontract === 'rw' || user?.permissions?.challan === 'rw') : user?.permissions?.challan === 'rw');
   const [activeTab, setActiveTab] = useState(canEdit ? 'create' : 'history'); // 'create' or 'history'
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -41,7 +42,7 @@ export default function GatePassPage() {
   const loadHistory = async () => {
     setLoading(true);
     try {
-      const res = await window.kadal.gatePass.getAll();
+      const res = await window.kadal.gatePass.getAll(subcontract ? { subcontract: true } : {});
       if (res.success) setHistory(res.data);
     } catch (e) { addToast('error', 'Failed to load history'); }
     setLoading(false);
@@ -54,7 +55,8 @@ export default function GatePassPage() {
       const res = await window.kadal.challans.getAll({ 
         search: q, 
         status: 'ACTIVE',
-        excludeUsedInGatePass: true
+        excludeUsedInGatePass: true,
+        ...(subcontract ? { subcontract: true } : {})
       });
       if (res.success) {
         setChallanResults(res.data.filter(c => !selectedChallans.find(sc => sc.id === c.id)));
@@ -86,6 +88,7 @@ export default function GatePassPage() {
 
       const res = await window.kadal.gatePass.create({
         challanIds: selectedChallans.map(c => c.id),
+        isSubcontract: subcontract,
         receiverName: uniqueReceivers.join(', '),
         receiverContact: uniqueContacts.join(', '),
         receiverAddress: uniqueAddresses.join('; '),

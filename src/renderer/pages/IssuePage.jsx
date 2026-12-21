@@ -17,7 +17,7 @@ const REPORT_TABS = [
   { id: 'issueReturnSummary', label: 'Issue vs Return Summary' },
 ];
 
-export default function IssuePage() {
+export default function IssuePage({ subcontract = false }) {
   const { addToast, user } = useStore();
   const [activeTab, setActiveTab] = useState('entry');
   return (
@@ -28,16 +28,42 @@ export default function IssuePage() {
           return <button key={t.id} className={`tab ${activeTab === t.id ? 'active' : ''}`} onClick={() => setActiveTab(t.id)}><Icon size={14} style={{marginRight:6}}/>{t.label}</button>;
         })}
       </div>
-      {activeTab === 'entry' && <IssueEntryTab addToast={addToast} user={user} />}
-      {activeTab === 'return' && <ReturnTab addToast={addToast} user={user} />}
-      {activeTab === 'reports' && <ReportsTab addToast={addToast} />}
+      {activeTab === 'entry' && <IssueEntryTab addToast={addToast} user={user} subcontract={subcontract} />}
+      {activeTab === 'return' && <ReturnTab addToast={addToast} subcontract={subcontract} />}
+      {activeTab === 'reports' && <ReportsTab addToast={addToast} subcontract={subcontract} />}
     </div>
   );
 }
 
 // ==================== ISSUE ENTRY TAB ====================
-function IssueEntryTab({ addToast, user }) {
-  const { issueForm, setIssueForm, issueItems, setIssueItems, clearIssue, openModal, showConfirm } = useStore();
+function IssueEntryTab({ addToast, user, subcontract = false }) {
+  const {
+    issueForm: storeIssueForm, setIssueForm: setStoreIssueForm,
+    issueItems: storeIssueItems, setIssueItems: setStoreIssueItems,
+    clearIssue: clearStoreIssue, openModal, showConfirm
+  } = useStore();
+  const [scIssueForm, setScIssueForm] = useState({
+    issueType: 'FACTORY', recipientId: '', recipientName: '',
+    issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '',
+    remarks: '', attachmentPath: ''
+  });
+  const [scIssueItems, setScIssueItems] = useState([]);
+  const issueForm = subcontract ? scIssueForm : storeIssueForm;
+  const setIssueForm = subcontract ? setScIssueForm : setStoreIssueForm;
+  const issueItems = subcontract ? scIssueItems : storeIssueItems;
+  const setIssueItems = subcontract ? setScIssueItems : setStoreIssueItems;
+  const clearIssue = useCallback(() => {
+    if (subcontract) {
+      setScIssueForm({
+        issueType: 'FACTORY', recipientId: '', recipientName: '',
+        issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '',
+        remarks: '', attachmentPath: ''
+      });
+      setScIssueItems([]);
+    } else {
+      clearStoreIssue();
+    }
+  }, [subcontract, clearStoreIssue]);
   const [recipients, setRecipients] = useState([]);
   const [allItems, setAllItems] = useState([]);
   const [distinctValues, setDistinctValues] = useState({ styles: [], orders: [], purchases: [] });
@@ -59,12 +85,13 @@ function IssueEntryTab({ addToast, user }) {
 
   const loadData = useCallback(async () => {
     try {
+      const scopeArg = subcontract ? { subcontract: true } : {};
       const [rRec, rIt, rDv, rNext, rIss, a] = await Promise.all([
         window.kadal.recipients.getAll().catch(() => null),
-        window.kadal.items.getAll({}).catch(() => null),
-        window.kadal.items.getDistinctValues().catch(() => null),
-        window.kadal.issues.getNextId().catch(() => null),
-        window.kadal.issues.getAll({}).catch(() => null),
+        window.kadal.items.getAll(scopeArg).catch(() => null),
+        window.kadal.items.getDistinctValues(scopeArg).catch(() => null),
+        window.kadal.issues.getNextId(scopeArg).catch(() => null),
+        window.kadal.issues.getAll(scopeArg).catch(() => null),
         window.kadal.approvals.getAll({ status: 'PENDING' }).catch(() => null),
       ]);
       if (rRec?.success) setRecipients(rRec.data);
@@ -137,7 +164,7 @@ function IssueEntryTab({ addToast, user }) {
         if (issueRes?.success) {
           setSelectedDetailIssue(issueRes.data);
         }
-        const prodRes = await window.kadal.production.getAll({});
+        const prodRes = await window.kadal.production.getAll(subcontract ? { subcontract: true } : {});
         if (prodRes?.success) {
           const matched = prodRes.data.filter(p => p.issue_id === selectedDetailIssue.id);
           setAssociatedProduction(matched);
@@ -239,6 +266,7 @@ function IssueEntryTab({ addToast, user }) {
     setSubmitting(true);
     try {
       const res = await window.kadal.issues.create({
+        isSubcontract: subcontract,
         issueType: issueForm.issueType, recipientId: issueForm.recipientId, recipientName: issueForm.recipientName,
         issueDate: issueForm.issueDate, expectedReturnDate: !isReturnable ? null : issueForm.expectedReturnDate, remarks: issueForm.remarks,
         isReturnable: isReturnable,
@@ -472,7 +500,36 @@ function IssueEntryTab({ addToast, user }) {
         <div className="card" style={{ padding: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
             <h4 style={{ margin: 0 }}>Items ({issueItems.length})</h4>
-            <button className="btn btn-outline btn-sm" onClick={() => openModal('ISSUE_BROWSER', { items: allItems, distinctValues })}>
+            <button
+              className="btn btn-outline btn-sm"
+              onClick={() => openModal('ISSUE_BROWSER', {
+                items: allItems,
+                distinctValues,
+                ...(subcontract ? {
+                  selectedItemIds: issueItems.map(i => i.itemId || i.id),
+                  onSelect: (it) => setIssueItems(prev => {
+                    const id = it.id;
+                    if (prev.some(p => (p.itemId || p.id) === id)) return prev;
+                    return [...prev, {
+                      itemId: id,
+                      name: it.name,
+                      itemCode: it.item_code || '',
+                      buyerName: it.buyer_name || '',
+                      color: it.color || '',
+                      size: it.size || '',
+                      orderQuantity: it.order_quantity || 0,
+                      currentStock: it.current_stock || 0,
+                      quantity: 1,
+                      unit: it.unit || 'pcs',
+                      styleNo: it.style_name || '',
+                      orderNumber: it.order_number || '',
+                      purchaseNo: it.purchase_no || '',
+                      notes: '',
+                    }];
+                  }),
+                } : {}),
+              })}
+            >
               <Search size={14} /> Browse Inventory
             </button>
           </div>
@@ -978,7 +1035,7 @@ function IssueEntryTab({ addToast, user }) {
 }
 
 // ==================== RETURN TAB ====================
-function ReturnTab({ addToast }) {
+function ReturnTab({ addToast, subcontract = false }) {
   const [issues, setIssues] = useState([]);
   const [selectedIssue, setSelectedIssue] = useState(null);
   const [returnItems, setReturnItems] = useState([]);
@@ -989,9 +1046,10 @@ function ReturnTab({ addToast }) {
   useEffect(() => { loadIssues(); }, []);
   const loadIssues = async () => {
     try {
+      const scopeArg = subcontract ? { subcontract: true } : {};
       const [r1, r2] = await Promise.all([
-        window.kadal.issues.getAll({ status: 'PENDING' }),
-        window.kadal.issues.getAll({ status: 'PARTIAL' }),
+        window.kadal.issues.getAll({ status: 'PENDING', ...scopeArg }),
+        window.kadal.issues.getAll({ status: 'PARTIAL', ...scopeArg }),
       ]);
       setIssues([...(r1?.data || []), ...(r2?.data || [])]);
     } catch (e) {}
@@ -1066,7 +1124,7 @@ function ReturnTab({ addToast }) {
 }
 
 // ==================== REPORTS TAB ====================
-function ReportsTab({ addToast }) {
+function ReportsTab({ addToast, subcontract = false }) {
   const [reportTab, setReportTab] = useState('issueReport');
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -1088,7 +1146,7 @@ function ReportsTab({ addToast }) {
       try {
         const [recRes, dvRes] = await Promise.all([
           window.kadal.recipients.getAll(),
-          window.kadal.items.getDistinctValues()
+          window.kadal.items.getDistinctValues(subcontract ? { subcontract: true } : {})
         ]);
         if (recRes?.success) setRecipientsList(recRes.data || []);
         else if (Array.isArray(recRes)) setRecipientsList(recRes);
@@ -1145,6 +1203,7 @@ function ReportsTab({ addToast }) {
     setLoading(true);
     try {
       const filters = {
+        ...(subcontract ? { subcontract: true } : {}),
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
         issueType: issueType || undefined,

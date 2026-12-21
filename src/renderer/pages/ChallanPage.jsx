@@ -15,13 +15,31 @@ const DEFAULT_CHALLAN_COL_WIDTHS = {
   unit: 45
 };
 
-export default function ChallanPage() {
+export default function ChallanPage({ subcontract = false, onCreated }) {
   const { 
     addToast, setPage, openModal, 
-    challanForm, setChallanForm, 
-    challanItems, setChallanItems, 
-    clearChallan, user, showConfirm
+    challanForm: storeChallanForm, setChallanForm: setStoreChallanForm, 
+    challanItems: storeChallanItems, setChallanItems: setStoreChallanItems, 
+    clearChallan: clearStoreChallan, user, showConfirm
   } = useStore();
+
+  const [scChallanForm, setScChallanForm] = useState({ receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' });
+  const [scChallanItems, setScChallanItems] = useState([]);
+  const challanForm = subcontract ? scChallanForm : storeChallanForm;
+  const setChallanForm = subcontract ? setScChallanForm : setStoreChallanForm;
+  const challanItems = subcontract ? scChallanItems : storeChallanItems;
+  const setChallanItems = subcontract ? setScChallanItems : setStoreChallanItems;
+  const clearChallan = useCallback(() => {
+    if (subcontract) {
+      setScChallanForm({ receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' });
+      setScChallanItems([]);
+    } else {
+      clearStoreChallan();
+    }
+  }, [subcontract, clearStoreChallan]);
+
+  const isAdmin = ['Super Admin', 'Admin'].includes(user?.roleName || user?.role_name);
+  const canEditChallan = isAdmin || (subcontract ? (user?.permissions?.subcontract === 'rw' || user?.permissions?.challan === 'rw') : user?.permissions?.challan === 'rw');
   
   const [items, setItems] = useState([]);
   const [distinctValues, setDistinctValues] = useState({ styles: [], orders: [], purchases: [] });
@@ -108,19 +126,20 @@ export default function ChallanPage() {
     setLoading(true);
     try {
       // Parallelize all fetches for maximum speed while maintaining individual resilience
+      const scopeArg = subcontract ? { subcontract: true } : {};
       const [
         itemsRes, dvRes, settingsRes, numberRes, recipientsRes, approvalsRes, addrRes, contRes, truckRes, pisRes
       ] = await Promise.all([
-        window.kadal.items.getAll().catch(e => ({ success: false, error: e })),
-        window.kadal.items.getDistinctValues().catch(e => ({ success: false, error: e })),
+        window.kadal.items.getAll(scopeArg).catch(e => ({ success: false, error: e })),
+        window.kadal.items.getDistinctValues(scopeArg).catch(e => ({ success: false, error: e })),
         window.kadal.settings.getAll().catch(e => ({ success: false, error: e })),
-        window.kadal.challans.getNextNumber().catch(e => ({ success: false, error: e })),
+        window.kadal.challans.getNextNumber(scopeArg).catch(e => ({ success: false, error: e })),
         window.kadal.recipients.getAll().catch(e => ({ success: false, error: e })),
         window.kadal.approvals.getAll({ status: 'PENDING' }).catch(e => ({ success: false, error: e })),
         window.kadal.challans.getFieldSuggestions('receiverAddress').catch(e => ({ success: false, error: e })),
         window.kadal.challans.getFieldSuggestions('receiverContact').catch(e => ({ success: false, error: e })),
         window.kadal.challans.getFieldSuggestions('truckNumber').catch(e => ({ success: false, error: e })),
-        window.kadal.finance?.getAll({ type: 'pi' }).catch(e => ({ success: false, error: e }))
+        window.kadal.finance?.getAll({ type: 'pi', ...scopeArg }).catch(e => ({ success: false, error: e }))
       ]);
 
       if (itemsRes?.success) setItems(itemsRes.data || []);
@@ -370,6 +389,7 @@ export default function ChallanPage() {
     try {
       const res = await window.kadal.challans.create({
         ...challanForm,
+        isSubcontract: subcontract,
         truckNumber: challanForm.truckNumber.trim(),
         piId: selectedPiId || challanForm?.piId || null,
         items: challanItems.map(i => ({ 
@@ -392,12 +412,22 @@ export default function ChallanPage() {
         if (res.data.pendingApproval) {
           addToast('success', 'Request submitted for Admin approval');
           clearChallan();
-          setPage('dashboard');
+          if (subcontract) {
+            await loadData();
+            onCreated?.(res.data);
+          } else {
+            setPage('dashboard');
+          }
         } else {
           addToast('success', `Challan ${res.data.challanNumber} created!`);
           try { await window.kadal.challans.exportPdf(res.data.id); } catch (e) {}
           clearChallan();
-          setPage('challan-history');
+          if (subcontract) {
+            await loadData();
+            onCreated?.(res.data);
+          } else {
+            setPage('challan-history');
+          }
         }
       } else { addToast('error', res.data?.error || res.error || 'Failed'); }
     } catch (e) { addToast('error', e.message); }
@@ -782,7 +812,7 @@ export default function ChallanPage() {
               suggestions={addressSuggestions}
               field="receiverAddress"
               placeholder="Full address"
-              disabled={user?.permissions?.challan !== 'rw'}
+              disabled={!canEditChallan}
               onDelete={deleteSuggestion}
             />
           </div>
@@ -795,7 +825,7 @@ export default function ChallanPage() {
             suggestions={truckSuggestions}
             field="truckNumber"
             placeholder="Enter Truck Number..."
-            disabled={user?.permissions?.challan !== 'rw'}
+            disabled={!canEditChallan}
             onDelete={deleteSuggestion}
           />
         </div>
@@ -803,8 +833,22 @@ export default function ChallanPage() {
         <div className="challan-items-section">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
             <h4 style={{ fontSize: 14, fontWeight: 600 }}>Items to Deliver</h4>
-            {user?.permissions?.challan === 'rw' && (
-              <button className="btn btn-outline btn-sm" onClick={() => openModal('CHALLAN_BROWSER', { items, distinctValues, lockedItemIds })}>
+            {canEditChallan && (
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={() => openModal('CHALLAN_BROWSER', {
+                  items,
+                  distinctValues,
+                  lockedItemIds,
+                  ...(subcontract ? {
+                    selectedItemIds: (challanItems || []).map(i => i.itemId),
+                    onSelect: (it) => setChallanItems(prev => {
+                      if (prev.some(p => p.itemId === it.itemId)) return prev;
+                      return [...prev, it];
+                    }),
+                  } : {}),
+                })}
+              >
                 <Search size={14} /> Browse Inventory
               </button>
             )}
@@ -812,7 +856,7 @@ export default function ChallanPage() {
 
           <div className="table-wrapper">
             <table className="data-table">
-              <thead><tr><th>Item</th><th>Order No</th><th>Order Qty</th><th>Delivered</th><th>Stock</th><th>Balance</th><th>Quantity</th><th>Unit</th>{user?.permissions?.challan === 'rw' && <th></th>}</tr></thead>
+              <thead><tr><th>Item</th><th>Order No</th><th>Order Qty</th><th>Delivered</th><th>Stock</th><th>Balance</th><th>Quantity</th><th>Unit</th>{canEditChallan && <th></th>}</tr></thead>
               <tbody>
                 {(challanItems || []).map((item, idx) => {
                   const totalAfter = (item.totalDelivered || 0) + item.quantity;

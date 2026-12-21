@@ -449,8 +449,8 @@ function registerIpcHandlers() {
 
     const subtitles = [];
     if (type === 'categoryDeliverySummary') {
-      const sumUnique = data.reduce((s, r) => s + (r.unique_items || 0), 0);
-      subtitles.push(`Total Categories: ${totalItems}    |    Total Unique Items: ${sumUnique.toLocaleString()}    |    Total Delivery Qty: ${totalQty.toLocaleString()}`);
+      const totalCategories = new Set(data.map(r => r.category_name || 'Uncategorized')).size;
+      subtitles.push(`Total Categories: ${totalCategories}    |    Total Items: ${totalItems.toLocaleString()}    |    Total Delivery Qty: ${totalQty.toLocaleString()}`);
     } else {
       subtitles.push(`Total Items: ${totalItems}    |    Total Delivery Qty: ${totalQty.toLocaleString()}`);
     }
@@ -535,14 +535,14 @@ function registerIpcHandlers() {
       excelOptions.subtitles = [...(excelOptions.subtitles || []), ...summary.subtitles];
       
       if (type === 'categoryDeliverySummary') {
-        const sumUnique = data.reduce((s, r) => s + (r.unique_items || 0), 0);
         const fmtBDT = (v) => `৳${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         const fmtUSD = (v) => `$${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         excelOptions.footerRow = [
-          { text: 'Grand Total:', colSpan: 2, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: 'Grand Total:', colSpan: 3, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
           {},
-          { text: sumUnique.toLocaleString(), alignment: 'center', bold: true, fillColor: '#f0f0f0' },
+          {},
           { text: summary.totalQty.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: '', fillColor: '#f0f0f0' },
           { text: summary.totalBDT > 0 ? fmtBDT(summary.totalBDT) : '-', alignment: 'right', bold: true, fillColor: '#f0f0f0' },
           { text: summary.totalUSD > 0 ? fmtUSD(summary.totalUSD) : '-', alignment: 'right', bold: true, fillColor: '#f0f0f0' }
         ];
@@ -563,14 +563,14 @@ function registerIpcHandlers() {
       pdfOptions.deliverySummary = summary;
       
       if (type === 'categoryDeliverySummary') {
-        const sumUnique = data.reduce((s, r) => s + (r.unique_items || 0), 0);
         const fmtBDT = (v) => `৳${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         const fmtUSD = (v) => `$${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
         pdfOptions.footerRow = [
-          { text: 'Grand Total:', colSpan: 2, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: 'Grand Total:', colSpan: 3, alignment: 'right', bold: true, fillColor: '#f0f0f0' },
           {},
-          { text: sumUnique.toLocaleString(), alignment: 'center', bold: true, fillColor: '#f0f0f0' },
+          {},
           { text: summary.totalQty.toLocaleString(), alignment: 'right', bold: true, fillColor: '#f0f0f0' },
+          { text: '', fillColor: '#f0f0f0' },
           { text: summary.totalBDT > 0 ? fmtBDT(summary.totalBDT) : '-', alignment: 'right', bold: true, fillColor: '#f0f0f0' },
           { text: summary.totalUSD > 0 ? fmtUSD(summary.totalUSD) : '-', alignment: 'right', bold: true, fillColor: '#f0f0f0' }
         ];
@@ -1127,12 +1127,13 @@ function getReportColumns(type) {
       ];
     case 'categoryDeliverySummary':
       return [
-        { key: 'sl_no', label: 'SL', width: 30, format: (v, r, i) => i + 1 },
-        { key: 'category_name', label: 'Category Name', width: '*', format: (v, r) => r.category_name || '-' },
-        { key: 'unique_items', label: 'Unique Items', width: 65, align: 'center', format: (v, r) => r.unique_items || 0 },
-        { key: 'total_delivered', label: 'Total Delivered', width: 75, align: 'right', format: (v, r) => r.total_delivered ?? 0 },
-        { key: 'total_value_bdt', label: 'Total Value (BDT)', width: 85, align: 'right', format: (v, r) => r.total_value_bdt > 0 ? `৳${Number(r.total_value_bdt).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
-        { key: 'total_value_usd', label: 'Total Value (USD)', width: 85, align: 'right', format: (v, r) => r.total_value_usd > 0 ? `$${Number(r.total_value_usd).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
+        { key: 'sl_no', label: 'SL', width: 25, format: (v, r, i) => i + 1 },
+        { key: 'category_name', label: 'Category Name', width: 75, format: (v, r) => r.category_name || '-' },
+        { key: 'item_name', label: 'Item Name', width: '*', format: (v, r) => r.item_name || '-' },
+        { key: 'total_delivered', label: 'Total Delivered', width: 55, align: 'right', format: (v, r) => Number(r.total_delivered ?? 0).toLocaleString() },
+        { key: 'unit_price', label: 'Unit Price', width: 52, align: 'right', format: (v, r) => `${r.currency === 'USD' ? '$' : '৳'}${Number(r.unit_price || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` },
+        { key: 'total_value_bdt', label: 'Total Value (BDT)', width: 70, align: 'right', format: (v, r) => r.total_value_bdt > 0 ? `৳${Number(r.total_value_bdt).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
+        { key: 'total_value_usd', label: 'Total Value (USD)', width: 70, align: 'right', format: (v, r) => r.total_value_usd > 0 ? `$${Number(r.total_value_usd).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '-' },
       ];
 
     case 'movementDetail':

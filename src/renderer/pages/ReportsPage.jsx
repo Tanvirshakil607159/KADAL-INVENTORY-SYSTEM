@@ -343,39 +343,37 @@ export default function ReportsPage() {
 
     if (activeTab === 'categoryDeliverySummary') {
       const activeOnly = data.filter(r => r.status === 'ACTIVE');
-      const catMap = {};
+      const catItemMap = {};
       activeOnly.forEach(r => {
-        const key = r.category_name || 'Uncategorized';
-        if (!catMap[key]) {
-          catMap[key] = {
-            category_name: key,
+        const catName = (r.category_name || 'Uncategorized').trim();
+        const itemName = (r.item_name || '-').trim();
+        const unitPrice = Number(r.unit_price) || 0;
+        const currency = r.currency || 'BDT';
+        const key = `${catName.toUpperCase()}__${itemName.toUpperCase()}__${unitPrice}__${currency}`;
+        if (!catItemMap[key]) {
+          catItemMap[key] = {
+            category_name: catName,
+            item_name: itemName,
+            unit_price: unitPrice,
+            currency,
             total_delivered: 0,
-            item_details_map: new Map(),
             total_value_bdt: 0,
-            total_value_usd: 0
+            total_value_usd: 0,
           };
         }
         const qty = Number(r.shipped_quantity) || 0;
-        const val = qty * (Number(r.unit_price) || 0);
-        catMap[key].total_delivered += qty;
-
-        const itemId = r.item_id || r.item_code;
-        if (itemId) {
-          if (!catMap[key].item_details_map.has(itemId)) {
-            const details = `${r.item_name || '-'}` + (r.item_code ? ` (${r.item_code})` : '') + ((r.size || r.color) ? ` - ${[r.size, r.color].filter(Boolean).join('/')}` : '');
-            catMap[key].item_details_map.set(itemId, details);
-          }
-        }
-
-        if (r.currency === 'USD') catMap[key].total_value_usd += val;
-        else catMap[key].total_value_bdt += val;
+        const val = qty * unitPrice;
+        catItemMap[key].total_delivered += qty;
+        if (currency === 'USD') catItemMap[key].total_value_usd += val;
+        else catItemMap[key].total_value_bdt += val;
       });
-      return Object.values(catMap).map(c => ({
-        ...c,
-        unique_items: c.item_details_map.size,
-        item_details_list: Array.from(c.item_details_map.values()),
-        item_details_text: Array.from(c.item_details_map.values()).join('\n')
-      })).sort((a, b) => (a.category_name || '').localeCompare(b.category_name || ''));
+      return Object.values(catItemMap).sort((a, b) => {
+        const cmpCat = (a.category_name || '').localeCompare(b.category_name || '');
+        if (cmpCat !== 0) return cmpCat;
+        const cmpItem = (a.item_name || '').localeCompare(b.item_name || '');
+        if (cmpItem !== 0) return cmpItem;
+        return (a.unit_price || 0) - (b.unit_price || 0);
+      });
     }
 
     return data;
@@ -569,17 +567,31 @@ export default function ReportsPage() {
     return { itemSummary, sumTotalQty, sumTotalBDT, sumTotalUSD, sumUniqueItems };
   }, [activeTab, sortedData]);
 
-  // Memoize category delivery summary aggregation
+  // Memoize category delivery summary aggregation (each item per row under its category)
   const categoryDeliverySummaryData = useMemo(() => {
     if (activeTab !== 'categoryDeliverySummary') return null;
-    const catData = getExportData();
+    const rawCatData = getExportData();
+    const catData = !sortConfig.key ? rawCatData : [...rawCatData].sort((a, b) => {
+      let valA = a[sortConfig.key];
+      let valB = b[sortConfig.key];
+      if (['total_delivered', 'unit_price', 'total_value_bdt', 'total_value_usd'].includes(sortConfig.key)) {
+        valA = Number(valA) || 0;
+        valB = Number(valB) || 0;
+      } else {
+        valA = (valA || '').toString().toLowerCase();
+        valB = (valB || '').toString().toLowerCase();
+      }
+      if (valA < valB) return sortConfig.direction === 'asc' ? -1 : 1;
+      if (valA > valB) return sortConfig.direction === 'asc' ? 1 : -1;
+      return 0;
+    });
     const sumTotalQty = catData.reduce((s, r) => s + r.total_delivered, 0);
-    const sumUniqueItems = catData.reduce((s, r) => s + (r.unique_items || 0), 0);
+    const sumUniqueItems = catData.length;
     const sumTotalBDT = catData.reduce((s, r) => s + r.total_value_bdt, 0);
     const sumTotalUSD = catData.reduce((s, r) => s + r.total_value_usd, 0);
-    const sumCategories = catData.length;
+    const sumCategories = new Set(catData.map(r => r.category_name || 'Uncategorized')).size;
     return { catData, sumTotalQty, sumUniqueItems, sumTotalBDT, sumTotalUSD, sumCategories };
-  }, [activeTab, getExportData]);
+  }, [activeTab, getExportData, sortConfig]);
 
   // Memoize daily/monthly delivery summary
   const dailyMonthlyData = useMemo(() => {
@@ -1115,27 +1127,34 @@ export default function ReportsPage() {
                 <tr>
                   <th>SL No.</th>
                   <SortHeader label="Category Name" field="category_name" sortConfig={sortConfig} onSort={handleSort} />
-                  <SortHeader label="Unique Items" field="unique_items" className="text-center" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Item Name" field="item_name" sortConfig={sortConfig} onSort={handleSort} />
                   <SortHeader label="Total Delivered" field="total_delivered" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
-                  <th className="text-right">Total Value (BDT)</th>
-                  <th className="text-right">Total Value (USD)</th>
+                  <SortHeader label="Unit Price" field="unit_price" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Total Value (BDT)" field="total_value_bdt" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
+                  <SortHeader label="Total Value (USD)" field="total_value_usd" className="text-right" sortConfig={sortConfig} onSort={handleSort} />
                 </tr>
               </thead>
-              <tbody>{catData.map((r, i) => (
-                <tr key={i}>
-                  <td>{i + 1}</td>
-                  <td style={{ fontWeight: 600 }}>{r.category_name}</td>
-                  <td className="text-center text-mono text-muted">{r.unique_items}</td>
-                  <td className="text-right text-mono fw-bold text-success">{r.total_delivered.toLocaleString()}</td>
-                  <td className="text-right text-mono">{r.total_value_bdt > 0 ? fmtBDT2(r.total_value_bdt) : '-'}</td>
-                  <td className="text-right text-mono" style={{ color: 'var(--warning)' }}>{r.total_value_usd > 0 ? fmtUSD2(r.total_value_usd) : '-'}</td>
-                </tr>
-              ))}</tbody>
+              <tbody>{catData.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((r, i) => {
+                const slNo = currentPage * PAGE_SIZE + i + 1;
+                return (
+                  <tr key={i}>
+                    <td>{slNo}</td>
+                    <td style={{ fontWeight: 600 }}>{r.category_name}</td>
+                    <td style={{ fontWeight: 600 }}>{r.item_name || '-'}</td>
+                    <td className="text-right text-mono fw-bold text-success">{r.total_delivered.toLocaleString()}</td>
+                    <td className="text-right text-mono">
+                      {r.currency === 'USD' ? '$' : '৳'}{Number(r.unit_price || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                    </td>
+                    <td className="text-right text-mono">{r.total_value_bdt > 0 ? fmtBDT2(r.total_value_bdt) : '-'}</td>
+                    <td className="text-right text-mono" style={{ color: 'var(--warning)' }}>{r.total_value_usd > 0 ? fmtUSD2(r.total_value_usd) : '-'}</td>
+                  </tr>
+                );
+              })}</tbody>
               <tfoot>
                 <tr style={{ fontWeight: 700, background: 'var(--card-bg)' }}>
-                  <td colSpan={2} style={{ textAlign: 'right' }}>Grand Total:</td>
-                  <td className="text-center text-mono fw-bold">{sumUniqueItems.toLocaleString()}</td>
+                  <td colSpan={3} style={{ textAlign: 'right' }}>Grand Total:</td>
                   <td className="text-right text-mono">{sumTotalQty.toLocaleString()}</td>
+                  <td></td>
                   <td className="text-right text-mono fw-bold">{sumTotalBDT > 0 ? fmtBDT2(sumTotalBDT) : '-'}</td>
                   <td className="text-right text-mono fw-bold" style={{ color: 'var(--warning)' }}>{sumTotalUSD > 0 ? fmtUSD2(sumTotalUSD) : '-'}</td>
                 </tr>

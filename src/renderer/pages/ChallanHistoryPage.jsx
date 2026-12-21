@@ -21,7 +21,7 @@ const SortHeader = React.memo(({ label, field, className = "", sortConfig, onSor
   </th>
 ));
 
-export default function ChallanHistoryPage() {
+export default function ChallanHistoryPage({ subcontract = false }) {
   const { addToast, showConfirm, user } = useStore();
   const [challans, setChallans] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -72,7 +72,13 @@ export default function ChallanHistoryPage() {
 
   const loadData = async () => {
     setLoading(true);
-    const res = await window.kadal.challans.getAll({ search, status: statusFilter || undefined, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined });
+    const res = await window.kadal.challans.getAll({
+      search,
+      status: statusFilter || undefined,
+      dateFrom: dateFrom || undefined,
+      dateTo: dateTo || undefined,
+      ...(subcontract ? { subcontract: true } : {}),
+    });
     if (res.success) setChallans(res.data);
     setLoading(false);
   };

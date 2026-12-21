@@ -61,6 +61,24 @@ export default function ChallanBrowserModal({ data }) {
 
   const addItem = async (item) => {
     if (item.current_stock <= 0) return addToast('error', `"${item.name}" has no stock`);
+    if (data.onSelect) {
+      if (data.selectedItemIds && data.selectedItemIds.includes(item.id)) return addToast('warning', 'Already added');
+      let totalDelivered = 0;
+      try {
+        const res = await window.kadal.challans.getTotalDelivered(item.id);
+        if (res.success) totalDelivered = res.data;
+      } catch (e) {}
+      data.onSelect({
+        itemId: item.id, itemName: item.name, itemCode: item.item_code,
+        size: item.size, color: item.color, unit: item.unit, available: item.current_stock,
+        buyerName: item.buyer_name || '', styleName: item.style_name || '', purchaseNo: item.purchase_no || '',
+        orderNumber: item.order_number || '', orderQuantity: item.order_quantity || 0,
+        totalDelivered,
+        quantity: 1, notes: '',
+      });
+      addToast('success', `Added ${item.name}`);
+      return;
+    }
     if (challanItems.some(i => i.itemId === item.id)) return addToast('warning', 'Already added');
 
     let totalDelivered = 0;

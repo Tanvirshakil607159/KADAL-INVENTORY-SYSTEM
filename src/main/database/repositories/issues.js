@@ -651,8 +651,9 @@ const IssuesRepo = {
           unit: r.unit || r.items?.unit || 'pcs',
           target_products: targetProducts,
           target_products_summary: targetProductsSummary,
+          _is_subcontract: isSubcontractIssue({ issue_id: r.issues?.issue_id, remarks: r.issues?.remarks }),
         };
-      });
+      }).filter(r => matchesScope(r._is_subcontract, filters));
 
       if (filters.issueType) result = result.filter(r => r.issue_type === filters.issueType);
       if (filters.status) result = result.filter(r => r.status === filters.status);
