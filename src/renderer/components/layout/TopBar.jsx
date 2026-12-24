@@ -1,11 +1,11 @@
 import React, { useEffect } from 'react';
 import useStore from '../../store/useStore';
 import { PAGE_TITLES } from '../../utils/moduleNavigation';
-import { RotateCw, Home, PanelLeft, Pause, Play, Sun, Moon } from 'lucide-react';
+import { RotateCw, Home, PanelLeft, Pause, Play, Sun, Moon, Snowflake } from 'lucide-react';
 
 export default function TopBar() {
   const { currentPage, user, setShowLanding, sidebarOpen, setSidebarOpen,
-    motionEnabled, setMotionEnabled, theme, setTheme, refreshTab } = useStore();
+    motionEnabled, setMotionEnabled, snowEnabled, setSnowEnabled, theme, setTheme, refreshTab } = useStore();
 
   const currentTitle = PAGE_TITLES[currentPage] || 'KADAL';
 
@@ -32,6 +32,11 @@ export default function TopBar() {
           <button type="button" aria-label="Switch to Dark Mode" title="Switch to Dark Mode" aria-pressed={theme === 'dark'} onClick={() => setTheme('dark')}><Moon size={14} /><span>Dark</span></button>
         </div>
         <div className="toolbar-capsule" role="group" aria-label="Window tools">
+          <button className={`btn-icon snow-toggle ${snowEnabled ? 'is-active' : ''}`} onClick={() => setSnowEnabled(!snowEnabled)}
+            aria-label={snowEnabled ? 'Turn off snowfall' : 'Turn on snowfall'}
+            title={snowEnabled ? 'Turn off snowfall' : 'Turn on snowfall'} aria-pressed={snowEnabled}>
+            <Snowflake size={16} />
+          </button>
           <button className="btn-icon motion-toggle" onClick={() => setMotionEnabled(!motionEnabled)}
             aria-label={motionEnabled ? 'Pause animations' : 'Enable animations'}
             title={motionEnabled ? 'Pause animations' : 'Enable animations'} aria-pressed={!motionEnabled}>

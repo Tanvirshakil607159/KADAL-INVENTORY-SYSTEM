@@ -37,12 +37,35 @@ function persistTabs(tabs, activeTabId, currentPage) {
 
 const initialTabState = readInitialTabState();
 
+const SNOW_STORAGE_KEY = 'kadal_snow';
+
+function readSnowEnabled() {
+  try {
+    const enabled = localStorage.getItem(SNOW_STORAGE_KEY) !== 'false';
+    document.documentElement.classList.toggle('has-snow', enabled);
+    return enabled;
+  } catch {
+    document.documentElement.classList.add('has-snow');
+    return true;
+  }
+}
+
 const useStore = create((set, get) => ({
   // Appearance is a preference on this device, independent of company settings.
   theme: applyTheme(readTheme(), false),
   setTheme: (theme, persist = true) => set({ theme: applyTheme(theme, persist) }),
   motionEnabled: applyMotion(readMotion(), false),
   setMotionEnabled: (enabled, persist = true) => set({ motionEnabled: applyMotion(enabled, persist) }),
+  snowEnabled: readSnowEnabled(),
+  setSnowEnabled: (enabled, persist = true) => {
+    const val = !!enabled;
+    document.documentElement.classList.toggle('has-snow', val);
+    if (persist) {
+      try { localStorage.setItem(SNOW_STORAGE_KEY, val ? 'true' : 'false'); }
+      catch {}
+    }
+    set({ snowEnabled: val });
+  },
 
   // Auth
   user: initialUser,

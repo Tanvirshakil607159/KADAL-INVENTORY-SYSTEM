@@ -6,6 +6,7 @@ import './styles/index.css';
 import './styles/themes.css';
 import './styles/liquid-glass.css';
 import WindowControls from './components/layout/WindowControls';
+import SnowOverlay from './components/common/SnowOverlay';
 import { webBridge } from './web/web-bridge';
 import useStore from './store/useStore';
 import { THEME_STORAGE_KEY, readTheme } from './theme';
@@ -17,6 +18,9 @@ window.addEventListener('storage', (event) => {
   }
   if (event.key === MOTION_STORAGE_KEY || event.key === null) {
     useStore.getState().setMotionEnabled(readMotion(), false);
+  }
+  if (event.key === 'kadal_snow' || event.key === null) {
+    useStore.getState().setSnowEnabled(localStorage.getItem('kadal_snow') !== 'false', false);
   }
 });
 
@@ -57,6 +61,7 @@ async function init() {
       <ErrorBoundary>
         <App />
       </ErrorBoundary>
+      <SnowOverlay />
       <WindowControls />
     </React.StrictMode>
   );
