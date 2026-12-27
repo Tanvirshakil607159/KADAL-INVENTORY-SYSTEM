@@ -314,7 +314,7 @@ export function buildSubcontractReportData(dataset = {}, filters = {}) {
   const clientByOrder = new Map();
   for (const it of scItems) {
     const pst = piStatsByItem.get(Number(it.id));
-    const derivedClient = it.client_name || (pst ? Array.from(pst.applicants)[0] : '') || '';
+    const derivedClient = it.subcontract_client || it.client_name || (pst ? Array.from(pst.applicants)[0] : '') || '';
     if (derivedClient && it.order_number && !clientByOrder.has(it.order_number)) {
       clientByOrder.set(it.order_number, derivedClient);
     }
@@ -335,6 +335,7 @@ export function buildSubcontractReportData(dataset = {}, filters = {}) {
     const openingStock = Number(it.opening_stock) || 0;
 
     const clientName =
+      it.subcontract_client ||
       it.client_name ||
       (pi ? Array.from(pi.applicants)[0] : '') ||
       Array.from(ch.receivers)[0] ||
@@ -342,7 +343,7 @@ export function buildSubcontractReportData(dataset = {}, filters = {}) {
       '';
     if (clientName) allClientsSet.add(clientName);
 
-    const clientRef = it.client_ref || it.purchase_no || '';
+    const clientRef = it.subcontract_ref || it.client_ref || it.purchase_no || '';
 
     // Intake / Order Qty
     const rawTotalReceived = hasDateFilter

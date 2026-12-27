@@ -8,6 +8,7 @@ import {
   FileSpreadsheet, FileText, ArrowUpDown, ArrowUp, ArrowDown,
   RotateCcw, Filter, X
 } from 'lucide-react';
+import { todayLocal } from '../utils/localDate';
 
 export default function ProductionPage() {
   const [activeTab, setActiveTab] = useState('entry');
@@ -696,7 +697,7 @@ function ProductionHistoryTab({ addToast, user }) {
 
   // Quick date presets
   const setFilterToday = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayLocal();
     setDateFrom(today);
     setDateTo(today);
   };

@@ -3,6 +3,8 @@ import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import useStore from '../store/useStore';
 import PaginationBar from '../components/common/PaginationBar';
 import { Search, FileText, XCircle, Eye, Download, FileSpreadsheet, Trash2, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { todayLocal } from '../utils/localDate';
+import useCloudRefresh from '../hooks/useCloudRefresh';
 
 const PAGE_SIZE = 50;
 
@@ -68,10 +70,15 @@ export default function ChallanHistoryPage({ subcontract = false }) {
 
   useEffect(() => {
     setCurrentPage(0);
-  }, [challans]);
+  }, [search, statusFilter, dateFrom, dateTo]);
 
-  const loadData = async () => {
-    setLoading(true);
+  // The list can get shorter (delete, or a change on another PC)
+  useEffect(() => {
+    if (currentPage > 0 && currentPage >= totalPages) setCurrentPage(Math.max(0, totalPages - 1));
+  }, [currentPage, totalPages]);
+
+  const loadData = async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     const res = await window.kadal.challans.getAll({
       search,
       status: statusFilter || undefined,
@@ -84,6 +91,7 @@ export default function ChallanHistoryPage({ subcontract = false }) {
   };
 
   useEffect(() => { loadData(); }, [search, statusFilter, dateFrom, dateTo]);
+  useCloudRefresh(['challans'], (options) => loadData(options));
 
   const viewDetail = async (id) => {
     const res = await window.kadal.challans.getById(id);
@@ -91,10 +99,8 @@ export default function ChallanHistoryPage({ subcontract = false }) {
   };
 
   const handleCancel = async (challan) => {
-    const reason = prompt('Reason for cancellation:');
+    const reason = await showConfirm({ title: 'Cancel Challan', message: `Cancel challan ${challan.challan_number}? Stock will be reversed.`, inputLabel: 'Reason for cancellation', type: 'warning', confirmText: 'Yes, Cancel', cancelText: 'Go Back' });
     if (!reason) return;
-    const confirmed = await showConfirm({ title: 'Cancel Challan', message: `Cancel challan ${challan.challan_number}? Stock will be reversed.`, type: 'warning', confirmText: 'Yes, Cancel' });
-    if (!confirmed) return;
     const res = await window.kadal.challans.cancel(challan.id, reason);
     if (res.success) { addToast('success', 'Challan cancelled and stock reversed'); loadData(); setDetail(null); }
     else addToast('error', res.error);
@@ -103,7 +109,7 @@ export default function ChallanHistoryPage({ subcontract = false }) {
   const handleDelete = async (challan) => {
     const confirmed = await showConfirm({ 
       title: 'Delete Challan', 
-      message: `Permanently DELETE challan ${challan.challan_number}? This action cannot be undone and will NOT reverse stock. Use only for data cleanup.`, 
+      message: `Permanently DELETE challan ${challan.challan_number}? This action cannot be undone.${challan.status === 'ACTIVE' ? ' Its quantities will go back to stock.' : ''}`,
       type: 'danger', 
       confirmText: 'Yes, Delete Permanently' 
     });
@@ -136,7 +142,7 @@ export default function ChallanHistoryPage({ subcontract = false }) {
   };
 
   const setFilterToday = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayLocal();
     setDateFrom(today);
     setDateTo(today);
   };

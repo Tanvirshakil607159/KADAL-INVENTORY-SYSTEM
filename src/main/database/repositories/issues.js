@@ -1,5 +1,5 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
-const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange, todayLocal } = require('../../utils/date-range');
 const {
   isSubcontractIssue,
   encodeSubcontractText,
@@ -36,21 +36,7 @@ function cleanRemarks(remarks) {
   return stripSubcontractTags(withoutProd);
 }
 
-async function fetchAllSupabase(queryBuilder, pageSize = 1000) {
-  let allData = [];
-  let page = 0;
-  while (true) {
-    const from = page * pageSize;
-    const to = from + pageSize - 1;
-    const { data, error } = await queryBuilder.range(from, to);
-    if (error) throw error;
-    if (!data || data.length === 0) break;
-    allData = allData.concat(data);
-    if (data.length < pageSize) break;
-    page++;
-  }
-  return allData;
-}
+const { fetchAllRows: fetchAllSupabase, orValue } = require('../../utils/cloud-fetch');
 
 const IssuesRepo = {
   // ==================== Issues ====================
@@ -70,7 +56,8 @@ const IssuesRepo = {
       if (filters.dateFrom) query = query.gte('issue_date', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('issue_date', dayEndIso(filters.dateTo));
       if (filters.search) {
-        query = query.or(`issue_id.ilike.%${filters.search}%,recipient_name.ilike.%${filters.search}%`);
+        const s = orValue(`%${filters.search}%`);
+        query = query.or(`issue_id.ilike.${s},recipient_name.ilike.${s}`);
       }
 
       const data = await fetchAllSupabase(query);
@@ -337,7 +324,11 @@ const IssuesRepo = {
         notes: item.notes || null,
       }));
       const { error: iErr } = await supabase.from('issue_items').insert(issueItems);
-      if (iErr) throw iErr;
+      if (iErr) {
+        // Don't leave an issue without items behind
+        await supabase.from('issues').delete().eq('id', iss.id);
+        throw iErr;
+      }
       return iss.id;
     }
 
@@ -418,9 +409,8 @@ const IssuesRepo = {
 
   async getNextIssueId(prefix = 'ISS') {
     if (isCloudEnabled()) {
-      const { data, error } = await getSupabase().from('issues')
-        .select('issue_id').like('issue_id', `${prefix}-%`).order('issue_id', { ascending: false });
-      if (error) throw error;
+      const data = await fetchAllSupabase(getSupabase().from('issues')
+        .select('issue_id').like('issue_id', `${prefix}-%`));
       let max = 0;
       (data || []).forEach(r => {
         const parts = r.issue_id.split('-');
@@ -542,6 +532,26 @@ const IssuesRepo = {
       WHERE id = ?
     `).run(returnedQty, damageQty, rejectedQty, issueItemId);
     return true;
+  },
+
+  /** Add (or subtract) production quantities on an issue line. Quantities never go below 0. */
+  async changeProductionQtys(issueItemId, { consumed = 0, wastage = 0, returned = 0 }) {
+    const row = await this.getIssueItemById(issueItemId);
+    if (!row) throw new Error(`Issue item not found: ${issueItemId}`);
+    const next = (value, change) => Math.max(0, (Number(value) || 0) + (Number(change) || 0));
+    const values = {
+      consumed_quantity: next(row.consumed_quantity, consumed),
+      damage_quantity: next(row.damage_quantity, wastage),
+      returned_quantity: next(row.returned_quantity, returned),
+    };
+    if (isCloudEnabled()) {
+      const { error } = await getSupabase().from('issue_items').update(values).eq('id', issueItemId);
+      if (error) throw error;
+    } else {
+      dbPrepare('UPDATE issue_items SET consumed_quantity = ?, damage_quantity = ?, returned_quantity = ? WHERE id = ?')
+        .run(values.consumed_quantity, values.damage_quantity, values.returned_quantity, issueItemId);
+    }
+    return row;
   },
 
   async getIssueItemById(issueItemId) {
@@ -845,7 +855,7 @@ const IssuesRepo = {
       const supabase = getSupabase();
       let query = supabase.from('return_items').select(`
         *,
-        returns (return_date, remarks, approval_status, issues (issue_id, recipient_name, issue_type), users!returns_created_by_fkey (full_name)),
+        returns (return_date, remarks, approval_status, issues (issue_id, recipient_name, issue_type, remarks), users!returns_created_by_fkey (full_name)),
         issue_items (item_id, items (name, item_code))
       `).order('id', { ascending: false });
       const data = await fetchAllSupabase(query);
@@ -862,7 +872,8 @@ const IssuesRepo = {
         damage_quantity: r.damage_quantity,
         rejected_quantity: r.rejected_quantity,
         notes: r.notes,
-      }));
+        _is_subcontract: isSubcontractIssue({ issue_id: r.returns?.issues?.issue_id, remarks: r.returns?.issues?.remarks }),
+      })).filter(r => matchesScope(r._is_subcontract, filters));
       if (filters.dateFrom) result = result.filter(r => inLocalRange(r.return_date, filters.dateFrom, null));
       if (filters.dateTo) result = result.filter(r => inLocalRange(r.return_date, null, filters.dateTo));
       if (filters.issueType) result = result.filter(r => r.issue_type === filters.issueType);
@@ -879,7 +890,7 @@ const IssuesRepo = {
 
     return dbPrepare(`
       SELECT ri.*, ret.return_date, ret.approval_status, ret.remarks as return_remarks,
-        iss.issue_id, iss.recipient_name, iss.issue_type,
+        iss.issue_id, iss.recipient_name, iss.issue_type, iss.remarks as issue_remarks,
         it.name as item_name, it.item_code,
         u.full_name as created_by_name
       FROM return_items ri
@@ -890,19 +901,19 @@ const IssuesRepo = {
       LEFT JOIN users u ON ret.created_by = u.id
       ${w}
       ORDER BY ret.return_date DESC
-    `).all(...params);
+    `).all(...params).filter(r => matchesScope(isSubcontractIssue({ issue_id: r.issue_id, remarks: r.issue_remarks }), filters));
   },
 
   async getEmployeeOutstandingReport(filters = {}) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       let query = supabase.from('issue_items').select(`
-        *, issues (issue_id, issue_type, recipient_name, issue_date, status, expected_return_date),
+        *, issues (issue_id, issue_type, recipient_name, issue_date, status, expected_return_date, remarks),
         items (name, item_code)
       `).order('id', { ascending: false });
       const data = await fetchAllSupabase(query);
       let result = data
-        .filter(r => r.issues?.issue_type === 'EMPLOYEE')
+        .filter(r => r.issues?.issue_type === 'EMPLOYEE' && matchesScope(isSubcontractIssue(r.issues), filters))
         .map(r => ({
           ...r,
           issue_id: r.issues?.issue_id,
@@ -928,7 +939,7 @@ const IssuesRepo = {
     const w = `WHERE ${where.join(' AND ')}`;
 
     return dbPrepare(`
-      SELECT ii.*, iss.issue_id, iss.recipient_name, iss.issue_date, iss.expected_return_date,
+      SELECT ii.*, iss.issue_id, iss.recipient_name, iss.issue_date, iss.expected_return_date, iss.remarks as issue_remarks,
         it.name as item_name, it.item_code,
         (ii.quantity - COALESCE(ii.returned_quantity,0) - COALESCE(ii.damage_quantity,0) - COALESCE(ii.rejected_quantity,0) - COALESCE(ii.consumed_quantity,0)) as outstanding
       FROM issue_items ii
@@ -936,7 +947,7 @@ const IssuesRepo = {
       JOIN items it ON ii.item_id = it.id
       ${w}
       ORDER BY iss.issue_date DESC
-    `).all(...params);
+    `).all(...params).filter(r => matchesScope(isSubcontractIssue({ issue_id: r.issue_id, remarks: r.issue_remarks }), filters));
   },
 
   async getFactoryProductionReport(filters = {}) {
@@ -970,10 +981,13 @@ const IssuesRepo = {
           id: r.id,
           issue_id: r.issues?.issue_id || '-',
           recipient_name: r.issues?.recipient_name || '-',
-          produced_at: r.produced_at || r.created_at,
-          quantity: r.quantity,
+          produced_at: r.created_at,
+          created_at: r.created_at,
+          quantity: r.production_quantity,
+          production_quantity: r.production_quantity,
+          wastage_quantity: r.wastage_quantity,
           remarks: r.remarks,
-          product_name: pItem.name || 'Unknown Product',
+          product_name: r.product_name || pItem.name || 'Unknown Product',
           product_code: pItem.item_code || '-',
           style_name: pItem.style_name || '-',
           purchase_no: pItem.purchase_no || '-',
@@ -1005,17 +1019,17 @@ const IssuesRepo = {
       JOIN issues iss ON fp.issue_id = iss.id
       LEFT JOIN items it ON fp.product_item_id = it.id
       ORDER BY fp.created_at DESC
-    `).all();
+    `).all().filter(r => inLocalRange(r.created_at, filters.dateFrom || null, filters.dateTo || null));
   },
 
   async getIssueReturnSummary(filters = {}) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       let query = supabase.from('issues').select(`
-        issue_id, issue_type, recipient_name, issue_date, status,
+        issue_id, issue_type, recipient_name, issue_date, status, remarks,
         issue_items (quantity, returned_quantity, damage_quantity, rejected_quantity, consumed_quantity)
       `).order('id', { ascending: false });
-      const data = await fetchAllSupabase(query);
+      const data = (await fetchAllSupabase(query)).filter(r => matchesScope(isSubcontractIssue(r), filters));
       let result = data.map(r => {
         const items = r.issue_items || [];
         const totalIssued = items.reduce((s, i) => s + i.quantity, 0);
@@ -1048,7 +1062,7 @@ const IssuesRepo = {
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
     return dbPrepare(`
-      SELECT iss.issue_id, iss.issue_type, iss.recipient_name, iss.issue_date, iss.status,
+      SELECT iss.issue_id, iss.issue_type, iss.recipient_name, iss.issue_date, iss.status, iss.remarks as issue_remarks,
         COALESCE(SUM(ii.quantity), 0) as total_issued,
         COALESCE(SUM(ii.returned_quantity), 0) as total_returned,
         COALESCE(SUM(ii.damage_quantity), 0) as total_damaged,
@@ -1060,42 +1074,40 @@ const IssuesRepo = {
       ${w}
       GROUP BY iss.id
       ORDER BY iss.issue_date DESC
-    `).all(...params);
+    `).all(...params).filter(r => matchesScope(isSubcontractIssue({ issue_id: r.issue_id, remarks: r.issue_remarks }), filters));
   },
 
   // Dashboard stats
-  async getPendingReturnsCount() {
-    if (isCloudEnabled()) {
-      const { count, error } = await getSupabase().from('issues')
-        .select('*', { count: 'exact', head: true })
-        .in('status', ['PENDING', 'PARTIAL']);
-      if (error) throw error;
-      return count || 0;
-    }
-    return dbPrepare("SELECT COUNT(*) as count FROM issues WHERE status IN ('PENDING', 'PARTIAL')").get().count;
+  async _getOpenIssues(filters = {}) {
+    const rows = isCloudEnabled()
+      ? await fetchAllSupabase(getSupabase().from('issues')
+        .select('issue_id, remarks, expected_return_date')
+        .in('status', ['PENDING', 'PARTIAL']))
+      : dbPrepare("SELECT issue_id, remarks, expected_return_date FROM issues WHERE status IN ('PENDING', 'PARTIAL')").all();
+    return rows.filter(r => matchesScope(isSubcontractIssue(r), filters));
   },
 
-  async getOverdueReturnsCount() {
-    const now = new Date().toISOString();
-    if (isCloudEnabled()) {
-      const { count, error } = await getSupabase().from('issues')
-        .select('*', { count: 'exact', head: true })
-        .in('status', ['PENDING', 'PARTIAL'])
-        .lt('expected_return_date', now)
-        .not('expected_return_date', 'is', null);
-      if (error) throw error;
-      return count || 0;
-    }
-    return dbPrepare("SELECT COUNT(*) as count FROM issues WHERE status IN ('PENDING', 'PARTIAL') AND expected_return_date IS NOT NULL AND expected_return_date < ?").get(now).count;
+  async getPendingReturnsCount(filters = {}) {
+    return (await this._getOpenIssues(filters)).length;
   },
 
-  async getTotalDamaged() {
-    if (isCloudEnabled()) {
-      const { data, error } = await getSupabase().from('issue_items').select('damage_quantity, rejected_quantity');
-      if (error) throw error;
-      return data.reduce((s, i) => s + (i.damage_quantity || 0) + (i.rejected_quantity || 0), 0);
-    }
-    return dbPrepare('SELECT COALESCE(SUM(damage_quantity + rejected_quantity), 0) as total FROM issue_items').get().total;
+  /** An issue is overdue from the day after its expected return date, not on the day itself. */
+  async getOverdueReturnsCount(filters = {}) {
+    const today = todayLocal();
+    return (await this._getOpenIssues(filters))
+      .filter(r => r.expected_return_date && String(r.expected_return_date).slice(0, 10) < today).length;
+  },
+
+  async getTotalDamaged(filters = {}) {
+    const rows = isCloudEnabled()
+      ? (await fetchAllSupabase(getSupabase().from('issue_items')
+        .select('damage_quantity, rejected_quantity, issues (issue_id, remarks)')
+        .or('damage_quantity.gt.0,rejected_quantity.gt.0')))
+        .map(r => ({ ...r, issue_id: r.issues?.issue_id, remarks: r.issues?.remarks }))
+      : dbPrepare('SELECT ii.damage_quantity, ii.rejected_quantity, iss.issue_id, iss.remarks FROM issue_items ii JOIN issues iss ON ii.issue_id = iss.id').all();
+    return rows
+      .filter(r => matchesScope(isSubcontractIssue({ issue_id: r.issue_id, remarks: r.remarks }), filters))
+      .reduce((s, i) => s + (Number(i.damage_quantity) || 0) + (Number(i.rejected_quantity) || 0), 0);
   },
 };
 

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import useStore from '../store/useStore';
 import { Moon, Sun, Check, Sparkles } from 'lucide-react';
 import { Save, Plus, Trash2, Edit2, Users, Tag, Truck, Building, Upload, FileSpreadsheet, Link, CheckCircle, AlertCircle, Download, Cloud, RefreshCw, ArrowUpCircle, ArrowDownCircle, FolderOpen, XCircle } from 'lucide-react';
+import { canEditSettingsTab } from '../utils/settingsAccess';
 
 const TABS = [
   { id: 'company', label: 'Company', icon: Building },
@@ -93,17 +94,19 @@ function AppearanceSettings() {
 function CompanySettings() {
   const { addToast, user } = useStore();
   const [settings, setSettings] = useState({});
+  const [saved, setSaved] = useState({}); // as last read, to send only what was changed here
   const [saving, setSaving] = useState(false);
-  const canEdit = user?.permissions?.settings === 'rw';
+  const canEdit = canEditSettingsTab(user, 'company');
 
-  useEffect(() => { window.kadal.settings.getAll().then(r => { if (r.success) setSettings(r.data); }); }, []);
+  useEffect(() => { window.kadal.settings.getAll().then(r => { if (r.success) { setSettings(r.data); setSaved(r.data); } }); }, []);
 
   const handleSave = async () => {
     if (!canEdit) return;
     setSaving(true);
-    const res = await window.kadal.settings.setBulk(settings);
-    if (res?.success) addToast('success', 'Settings saved');
-    else addToast('error', 'Failed');
+    const changed = Object.fromEntries(Object.entries(settings).filter(([key, value]) => value !== saved[key]));
+    const res = await window.kadal.settings.setBulk(changed);
+    if (res?.success) { setSaved(settings); addToast('success', 'Settings saved'); }
+    else addToast('error', res?.error || 'Failed to save settings');
     setSaving(false);
   };
 
@@ -291,14 +294,13 @@ function UserSettings() {
 
   return (
     <div>
-      <div className="toolbar"><div className="toolbar-left"></div>{user?.permissions?.settings === 'rw' && <button className="btn btn-primary btn-sm" onClick={() => openModal('USER_FORM', { initialForm: { username: '', fullName: '', password: '', roleId: 2, perms: { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, subcontract: false, reports: false, settings: false, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false } }, onSaved: load })}><Plus size={14} /> Add User</button>}</div>
+      <div className="toolbar"><div className="toolbar-left"></div>{canEditSettingsTab(user, 'users') && <button className="btn btn-primary btn-sm" onClick={() => openModal('USER_FORM', { initialForm: { username: '', fullName: '', password: '', roleId: 2, perms: { dashboard: false, inventory: false, pending_items: false, warehouses: false, challan: false, approvals: false, gate_pass: false, requisition: false, issue: false, production: false, subcontract: false, reports: false, settings: false, backup: false, finance: false, finance_pi: false, finance_reconciliation: false, finance_bill: false } }, onSaved: load })}><Plus size={14} /> Add User</button>}</div>
       <div className="table-wrapper">
         <table className="data-table">
           <thead><tr><th>Username</th><th>Full Name</th><th>Role</th><th>Status</th><th>Last Login</th><th>Actions</th></tr></thead>
           <tbody>{users.map(u => {
             const isTargetSuperAdmin = u.role_name === 'Super Admin';
-            const p = user?.permissions || {};
-            const hasSettingsUsers = Object.hasOwn(p, 'settings_users') ? (p.settings_users === 'rw' || p.settings_users === true) : (p.settings === 'rw' || p.settings === true);
+            const hasSettingsUsers = canEditSettingsTab(user, 'users');
             const canEdit = (user?.roleName === 'Super Admin' || !isTargetSuperAdmin) && hasSettingsUsers;
 
             return (
@@ -332,7 +334,7 @@ function CategorySettings() {
   const { addToast, user } = useStore();
   const [cats, setCats] = useState([]);
   const [name, setName] = useState('');
-  const canEdit = user?.permissions?.settings === 'rw';
+  const canEdit = canEditSettingsTab(user, 'categories');
 
   const load = () => window.kadal.categories.getAll().then(r => { if (r.success) setCats(r.data); });
   useEffect(() => { load(); }, []);
@@ -376,7 +378,7 @@ function UnitSettings() {
   const { addToast, user } = useStore();
   const [units, setUnits] = useState([]);
   const [name, setName] = useState('');
-  const canEdit = user?.permissions?.settings === 'rw';
+  const canEdit = canEditSettingsTab(user, 'units');
 
   const load = () => window.kadal.units.getAll().then(r => { if (r.success) setUnits(r.data); });
   useEffect(() => { load(); }, []);
@@ -419,7 +421,7 @@ function UnitSettings() {
 function SupplierSettings() {
   const { addToast, openModal, user } = useStore();
   const [suppliers, setSuppliers] = useState([]);
-  const canEdit = user?.permissions?.settings === 'rw';
+  const canEdit = canEditSettingsTab(user, 'suppliers');
 
   const load = () => window.kadal.suppliers.getAll().then(r => { if (r.success) setSuppliers(r.data); });
   useEffect(() => { load(); }, []);
@@ -468,7 +470,7 @@ function BuyerSettings() {
   const { addToast, user } = useStore();
   const [buyers, setBuyers] = useState([]);
   const [name, setName] = useState('');
-  const canEdit = user?.permissions?.settings === 'rw';
+  const canEdit = canEditSettingsTab(user, 'buyers');
 
   const load = () => window.kadal.buyers.getAll().then(r => { if (r.success) setBuyers(r.data); });
   useEffect(() => { load(); }, []);

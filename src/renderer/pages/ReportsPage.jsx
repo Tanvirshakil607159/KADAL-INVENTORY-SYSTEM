@@ -248,21 +248,23 @@ export default function ReportsPage() {
         case 'lowStock': res = await window.kadal.reports.lowStockReport(filters); break;
         case 'challan': res = await window.kadal.reports.challanHistory(filters); break;
         case 'itemChallan': res = await window.kadal.reports.challanHistory(filters); break;
-        case 'dailyDelivery': res = await window.kadal.reports.challanHistory(filters); break;
+        // A cancelled challan is not a delivery: it is only listed when the user picks that status
+        case 'dailyDelivery': res = await window.kadal.reports.challanHistory({ ...filters, status: status || 'ACTIVE' }); break;
         case 'itemDeliverySummary': res = await window.kadal.reports.challanHistory(filters); break;
         case 'categoryDeliverySummary': res = await window.kadal.reports.challanHistory(filters); break;
-        case 'monthlyReport': res = await window.kadal.reports.challanHistory({ ...filters, limit: 5000 }); break;
+        case 'monthlyReport': res = await window.kadal.reports.challanHistory({ ...filters, status: status || 'ACTIVE' }); break;
         case 'audit': {
           const auditRes = await window.kadal.reports.auditReport({ ...filters, cutoffDate: auditCutoffDate });
           if (auditRes?.success) {
             setAuditData(auditRes.data);
-          }
+          } else addToast('error', auditRes?.error || 'Failed to load report');
           setLoading(false);
           return;
         }
       }
 
       if (res?.success) setData(res.data || []);
+      else addToast('error', res?.error || 'Failed to load report');
     } catch (e) { addToast('error', 'Failed to load report'); }
     setLoading(false);
   }, [activeTab, dateFrom, dateTo, selectedMonth, debouncedSearch, styleName, orderNumber, purchaseNo, buyerName, categoryId, auditCutoffDate, status, receiverName, addToast]);
@@ -511,15 +513,15 @@ export default function ReportsPage() {
   }, [addToast]);
 
   const handleCancelReport = useCallback(async (row) => {
-    const reason = prompt('Reason for cancellation:');
-    if (!reason) return;
-    const confirmed = await showConfirm({
+    const reason = await showConfirm({
       title: 'Cancel Challan',
       message: `Cancel challan ${row.challan_number}? Stock will be reversed.`,
+      inputLabel: 'Reason for cancellation',
       type: 'warning',
-      confirmText: 'Yes, Cancel'
+      confirmText: 'Yes, Cancel',
+      cancelText: 'Go Back'
     });
-    if (!confirmed) return;
+    if (!reason) return;
     const res = await window.kadal.challans.cancel(row.challan_id, reason);
     if (res.success) {
       addToast('success', 'Challan cancelled and stock reversed');
@@ -531,7 +533,7 @@ export default function ReportsPage() {
   const handleDeleteReport = useCallback(async (row) => {
     const confirmed = await showConfirm({
       title: 'Delete Challan',
-      message: `Permanently DELETE challan ${row.challan_number}? This action cannot be undone and will NOT reverse stock. Use only for data cleanup.`,
+      message: `Permanently DELETE challan ${row.challan_number}? This action cannot be undone.${row.status === 'ACTIVE' ? ' Its quantities will go back to stock.' : ''}`,
       type: 'danger',
       confirmText: 'Yes, Delete Permanently'
     });

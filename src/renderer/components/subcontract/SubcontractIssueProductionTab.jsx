@@ -4,6 +4,7 @@ import {
   Send, Plus, Trash2, Eye, FileText, FileSpreadsheet, Hammer, History,
   RefreshCw, Lock, RotateCcw, CheckCircle2, AlertTriangle
 } from 'lucide-react';
+import { todayLocal } from '../../utils/localDate';
 
 export default function SubcontractIssueProductionTab({ mode = 'issue', onDataChanged, onJumpToStage }) {
   const { addToast, showConfirm, user } = useStore();
@@ -20,7 +21,7 @@ export default function SubcontractIssueProductionTab({ mode = 'issue', onDataCh
   // Issue Form State
   const [showCreateIssue, setShowCreateIssue] = useState(false);
   const [recipientId, setRecipientId] = useState('');
-  const [issueDate, setIssueDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [issueDate, setIssueDate] = useState(() => todayLocal());
   const [remarks, setRemarks] = useState('');
   const [selectedTargets, setSelectedTargets] = useState([]);
   const [selectedRawMaterials, setSelectedRawMaterials] = useState([]);

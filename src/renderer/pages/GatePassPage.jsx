@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import useStore from '../store/useStore';
 import { Search, Plus, Trash2, Printer, FileText, Package, Box, Truck } from 'lucide-react';
+import useCloudRefresh from '../hooks/useCloudRefresh';
 
 export default function GatePassPage({ subcontract = false }) {
   const { addToast, user, showConfirm } = useStore();
@@ -39,8 +40,13 @@ export default function GatePassPage({ subcontract = false }) {
     loadUsedChallanIds();
   }, []);
 
-  const loadHistory = async () => {
-    setLoading(true);
+  useCloudRefresh(['gate_passes'], (options) => {
+    loadUsedChallanIds();
+    if (activeTab === 'history') loadHistory(options);
+  });
+
+  const loadHistory = async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     try {
       const res = await window.kadal.gatePass.getAll(subcontract ? { subcontract: true } : {});
       if (res.success) setHistory(res.data);
@@ -104,12 +110,13 @@ export default function GatePassPage({ subcontract = false }) {
         cartons: parseInt(cartons) || 0,
         plasticBags: parseInt(plasticBags) || 0
       });
-      if (res.success) {
-        if (res.pendingApproval) {
+      const result = res?.data || {};
+      if (res?.success) {
+        if (result.pendingApproval) {
           addToast('info', 'Gate Pass request sent for Admin approval');
         } else {
-          addToast('success', `Gate Pass ${res.gatePassNumber} created!`);
-          window.kadal.gatePass.exportPdf(res.id);
+          addToast('success', `Gate Pass ${result.gatePassNumber} created!`);
+          exportPdf(result.id);
         }
         // Reset
         setSelectedChallans([]);
@@ -118,16 +125,17 @@ export default function GatePassPage({ subcontract = false }) {
         setPlasticBags(0);
         loadUsedChallanIds(); // Refresh used IDs to hide them from search
       } else {
-        addToast('error', res.error || 'Failed to create Gate Pass');
+        addToast('error', res?.error || 'Failed to create Gate Pass');
       }
     } catch (e) {
-      addToast('error', 'An error occurred');
+      addToast('error', e.message || 'An error occurred');
     }
     setCreating(false);
   };
 
-  const exportPdf = (id) => {
-    window.kadal.gatePass.exportPdf(id);
+  const exportPdf = async (id) => {
+    const res = await window.kadal.gatePass.exportPdf(id);
+    if (res && res.success === false) addToast('error', res.error || 'Failed to create the Gate Pass PDF');
   };
 
   return (

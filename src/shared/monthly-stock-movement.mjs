@@ -104,15 +104,21 @@ export function formatReportDate(val) {
   return `${mm}-${dd}-${yyyy}`;
 }
 
+/** Stock change of one history entry: IN adds, OUT removes, ADJUSTMENT sets a new total. */
+function stockChange(tx) {
+  const qty = Number(tx.quantity) || 0;
+  if (tx.type === 'IN') return qty;
+  if (tx.type === 'OUT') return -qty;
+  if (tx.type === 'ADJUSTMENT') return (Number(tx.stock_after) || 0) - (Number(tx.stock_before) || 0);
+  return 0;
+}
+
 export function aggregateMonthlyMovementRows(items, monthTxs, afterEndTxs, priorLastInMap = {}) {
   const afterDeltaMap = new Map();
   for (const tx of afterEndTxs || []) {
     const id = Number(tx.item_id);
-    const qty = Number(tx.quantity) || 0;
-    const prev = afterDeltaMap.get(id) || 0;
     // Reverse post-month transactions to obtain stock at end of selected month
-    if (tx.type === 'IN') afterDeltaMap.set(id, prev - qty);
-    else if (tx.type === 'OUT') afterDeltaMap.set(id, prev + qty);
+    afterDeltaMap.set(id, (afterDeltaMap.get(id) || 0) - stockChange(tx));
   }
 
   const monthStatsMap = new Map();
@@ -131,6 +137,10 @@ export function aggregateMonthlyMovementRows(items, monthTxs, afterEndTxs, prior
       }
     } else if (tx.type === 'OUT') {
       stats.totalIssue += qty;
+    } else if (tx.type === 'ADJUSTMENT') {
+      const change = stockChange(tx);
+      if (change > 0) stats.totalIn += change;
+      else stats.totalIssue -= change;
     }
     const note = String(tx.notes || '').trim();
     if (note && !stats.notes.includes(note)) {
@@ -189,8 +199,9 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
     .order('id');
 
   if (filters.search) {
-    const s = filters.search;
-    itemsQuery = itemsQuery.or(`name.ilike.%${s}%,item_code.ilike.%${s}%,style_name.ilike.%${s}%,order_number.ilike.%${s}%,purchase_no.ilike.%${s}%`);
+    // Quoted, so commas and brackets in the search text do not break the query
+    const s = `"%${String(filters.search).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}%"`;
+    itemsQuery = itemsQuery.or(`name.ilike.${s},item_code.ilike.${s},style_name.ilike.${s},order_number.ilike.${s},purchase_no.ilike.${s}`);
   }
   if (filters.styleName) itemsQuery = itemsQuery.eq('style_name', filters.styleName);
   if (filters.orderNumber) itemsQuery = itemsQuery.eq('order_number', filters.orderNumber);
@@ -203,7 +214,7 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
     fetchAllFn(
       supabase
         .from('stock_transactions')
-        .select('item_id, type, quantity, created_at, notes')
+        .select('item_id, type, quantity, stock_before, stock_after, created_at, notes')
         .gte('created_at', win.startIso)
         .lte('created_at', win.endIso)
         .order('created_at', { ascending: true })
@@ -211,7 +222,7 @@ export async function fetchMonthlyStockMovementSupabase(supabase, filters = {}, 
     fetchAllFn(
       supabase
         .from('stock_transactions')
-        .select('item_id, type, quantity')
+        .select('item_id, type, quantity, stock_before, stock_after')
         .gt('created_at', win.endIso)
         .order('id', { ascending: true })
     ),

@@ -10,22 +10,7 @@ const {
   matchesScope,
 } = require('../../shared/subcontract-utils');
 
-// Helper to paginate Supabase queries
-async function fetchAllSupabase(queryBuilder, pageSize = 1000) {
-  let allData = [];
-  let page = 0;
-  while (true) {
-    const from = page * pageSize;
-    const to = from + pageSize - 1;
-    const { data, error } = await queryBuilder.range(from, to);
-    if (error) throw error;
-    if (!data || data.length === 0) break;
-    allData = allData.concat(data);
-    if (data.length < pageSize) break;
-    page++;
-  }
-  return allData;
-}
+const { fetchAllRows: fetchAllSupabase } = require('../utils/cloud-fetch');
 
 const ReportService = {
   async stockReport(filters = {}) { return await ItemsRepo.getAll(filters); },
@@ -71,7 +56,7 @@ const ReportService = {
       // 2. Fetch post-cutoff transactions to reverse them
       const postCutoffTxs = await fetchAllSupabase(
         supabase.from('stock_transactions')
-          .select('item_id, type, quantity')
+          .select('item_id, type, quantity, stock_before, stock_after')
           .gt('created_at', cutoffTimestamp)
           .order('id')
       );
@@ -84,6 +69,7 @@ const ReportService = {
         // Reverse: subtract IN, add back OUT
         if (tx.type === 'IN') adjustmentMap[itemId] -= (tx.quantity || 0);
         if (tx.type === 'OUT') adjustmentMap[itemId] += (tx.quantity || 0);
+        if (tx.type === 'ADJUSTMENT') adjustmentMap[itemId] -= (Number(tx.stock_after) || 0) - (Number(tx.stock_before) || 0);
       }
 
       const mapped = allItems.map(i => {
@@ -147,6 +133,7 @@ const ReportService = {
             issue_status: r.issues?.status,
             item_name: r.items?.name,
             item_code: r.items?.item_code,
+            category_id: r.items?.category_id ?? null,
             unit: r.unit || r.items?.unit || 'pcs',
             unit_price: r.items?.unit_price || 0,
             currency: r.items?.currency || 'BDT',
@@ -172,55 +159,31 @@ const ReportService = {
       // ---- Local SQLite fallback ----
       // Calculate stock at cutoff: current_stock - (IN after cutoff) + (OUT after cutoff)
 
-      // Raw Material
-      rawMaterials = dbPrepare(`
-        SELECT i.*, c.name as category_name, s.name as supplier_name,
-          (i.current_stock 
-            - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-            + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-          ) as current_stock,
-          (
-            (i.current_stock 
-              - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-              + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-            ) * COALESCE(i.unit_price, 0)
-          ) as total_value
-        FROM items i
-        LEFT JOIN categories c ON i.category_id = c.id
-        LEFT JOIN suppliers s ON i.supplier_id = s.id
-        WHERE i.is_active = 1 AND COALESCE(i.source_type, 'SOURCE') = 'SOURCE'
-        AND (i.current_stock 
-            - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-            + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-        ) > 0
-        ORDER BY i.name
-      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql)
+      // Stock at the cutoff = stock now, minus every change made after it
+      const stockAtCutoffOf = (sourceWhere) => dbPrepare(`
+        SELECT x.* FROM (
+          SELECT i.*, c.name as category_name, s.name as supplier_name,
+            i.current_stock - COALESCE((
+              SELECT SUM(CASE st.type
+                WHEN 'IN' THEN st.quantity
+                WHEN 'OUT' THEN -st.quantity
+                WHEN 'ADJUSTMENT' THEN COALESCE(st.stock_after, 0) - COALESCE(st.stock_before, 0)
+                ELSE 0 END)
+              FROM stock_transactions st WHERE st.item_id = i.id AND datetime(st.created_at) > ?
+            ), 0) as stock_at_cutoff
+          FROM items i
+          LEFT JOIN categories c ON i.category_id = c.id
+          LEFT JOIN suppliers s ON i.supplier_id = s.id
+          WHERE i.is_active = 1 AND ${sourceWhere}
+        ) x
+        WHERE x.stock_at_cutoff > 0
+        ORDER BY x.name
+      `).all(cutoffSql)
+        .map(({ stock_at_cutoff, ...i }) => ({ ...i, current_stock: stock_at_cutoff, total_value: stock_at_cutoff * (Number(i.unit_price) || 0) }))
         .filter(i => matchesScope(isSubcontractItem(i), filters));
 
-      // Finished Goods
-      finishedGoods = dbPrepare(`
-        SELECT i.*, c.name as category_name, s.name as supplier_name,
-          (i.current_stock 
-            - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-            + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-          ) as current_stock,
-          (
-            (i.current_stock 
-              - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-              + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-            ) * COALESCE(i.unit_price, 0)
-          ) as total_value
-        FROM items i
-        LEFT JOIN categories c ON i.category_id = c.id
-        LEFT JOIN suppliers s ON i.supplier_id = s.id
-        WHERE i.is_active = 1 AND i.source_type = 'PRODUCTION'
-        AND (i.current_stock 
-            - COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'IN' AND datetime(st.created_at) > ?), 0)
-            + COALESCE((SELECT SUM(st.quantity) FROM stock_transactions st WHERE st.item_id = i.id AND st.type = 'OUT' AND datetime(st.created_at) > ?), 0)
-        ) > 0
-        ORDER BY i.name
-      `).all(cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql, cutoffSql)
-        .filter(i => matchesScope(isSubcontractItem(i), filters));
+      rawMaterials = stockAtCutoffOf("COALESCE(i.source_type, 'SOURCE') = 'SOURCE'");
+      finishedGoods = stockAtCutoffOf("i.source_type = 'PRODUCTION'");
 
       // Working Process In Hand — only issues on or before cutoff
       workingProcess = dbPrepare(`
@@ -332,17 +295,17 @@ const ReportService = {
       const start = dayStartIso(date);
       const end = dayEndIso(date);
       
-      const { data: chRows } = await supabase.from('challans')
+      const chRows = await fetchAllSupabase(supabase.from('challans')
         .select('id, challan_number, notes')
         .gte('challan_date', start)
-        .lte('challan_date', end);
+        .lte('challan_date', end));
       challansCreated = (chRows || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
       
-      const { data: txs } = await supabase.from('stock_transactions')
+      const txs = await fetchAllSupabase(supabase.from('stock_transactions')
         .select('*, items(name, item_code, notes)')
         .gte('created_at', start)
         .lte('created_at', end)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false }));
         
       transactions = (txs || [])
         .filter(t => matchesScope(isSubcontractItem(t.items), filters))
@@ -374,17 +337,16 @@ const ReportService = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       
-      const { data: chRows } = await supabase.from('challans')
+      const chRows = await fetchAllSupabase(supabase.from('challans')
         .select('id, challan_number, notes')
         .gte('challan_date', start)
-        .lte('challan_date', end);
+        .lte('challan_date', end));
       totalChallans = (chRows || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
 
-      const { data: txs, error: txErr } = await supabase.from('stock_transactions')
+      const txs = await fetchAllSupabase(supabase.from('stock_transactions')
         .select('created_at, type, quantity, item_id, items(name, item_code, notes)')
         .gte('created_at', start)
-        .lte('created_at', end);
-      if (txErr) throw txErr;
+        .lte('created_at', end));
 
       const dbMap = {};
       const moversMap = {};
@@ -469,14 +431,14 @@ const ReportService = {
     `).all(...params).filter(i => matchesScope(isSubcontractItem(i), filters));
 
     const monthTxs = dbPrepare(`
-      SELECT item_id, type, quantity, created_at, notes
+      SELECT item_id, type, quantity, stock_before, stock_after, created_at, notes
       FROM stock_transactions
       WHERE datetime(created_at) >= ? AND datetime(created_at) <= ?
       ORDER BY datetime(created_at) ASC
     `).all(startSql, endSql);
 
     const afterEndTxs = dbPrepare(`
-      SELECT item_id, type, quantity
+      SELECT item_id, type, quantity, stock_before, stock_after
       FROM stock_transactions
       WHERE datetime(created_at) > ?
     `).all(endSql);

@@ -58,6 +58,7 @@ const ItemPriceTiersRepo = {
             .select('*')
             .gt('quantity', 0)
             .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
             .range(from, to);
           if (error) throw error;
           if (!data || data.length === 0) break;
@@ -317,12 +318,23 @@ const ItemPriceTiersRepo = {
     }
   },
 
+  async getById(tierId) {
+    const parsedId = Number(tierId);
+    if (!parsedId) return null;
+    if (isCloudEnabled()) {
+      const { data, error } = await getSupabase().from('item_price_tiers').select('*').eq('id', parsedId).maybeSingle();
+      if (error) throw error;
+      return data;
+    }
+    return dbPrepare('SELECT * FROM item_price_tiers WHERE id = ?').get(parsedId) || null;
+  },
+
   /**
-   * Update an existing price tier directly.
+   * Update an existing price tier. The caller changes the item's stock to match.
    */
   async updateTier(tierId, data) {
     const parsedId = Number(tierId);
-    if (!parsedId) return false;
+    if (!parsedId) throw new Error('Invalid price tier');
 
     const numQty = Number(data.quantity);
     const numPrice = Number(data.unit_price || 0);
@@ -330,51 +342,24 @@ const ItemPriceTiersRepo = {
     const convRate = curr === 'USD' ? (Number(data.conversion_rate) || null) : null;
 
     if (isCloudEnabled()) {
-      try {
-        const supabase = getSupabase();
-        const { error } = await supabase
-          .from('item_price_tiers')
-          .update({
-            quantity: numQty,
-            unit_price: numPrice,
-            currency: curr,
-            conversion_rate: convRate,
-            updated_at: new Date().toISOString()
-          })
-          .eq('id', parsedId);
-        if (error) throw error;
-
-        // Auto-sync item current_stock to sum of active tiers
-        const { data: tierRow } = await supabase.from('item_price_tiers').select('item_id').eq('id', parsedId).single();
-        if (tierRow?.item_id) {
-          const { data: allActive } = await supabase.from('item_price_tiers').select('quantity').eq('item_id', tierRow.item_id).gt('quantity', 0);
-          const totalStock = (allActive || []).reduce((sum, t) => sum + Number(t.quantity || 0), 0);
-          await supabase.from('items').update({ current_stock: totalStock, updated_at: new Date().toISOString() }).eq('id', tierRow.item_id);
-        }
-
-        return true;
-      } catch (e) {
-        console.warn('[ItemPriceTiersRepo] Cloud updateTier error:', e.message);
-        return false;
-      }
-    }
-
-    try {
-      dbPrepare(
-        'UPDATE item_price_tiers SET quantity = ?, unit_price = ?, currency = ?, conversion_rate = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-      ).run(numQty, numPrice, curr, convRate, parsedId);
-
-      const tierRow = dbPrepare('SELECT item_id FROM item_price_tiers WHERE id = ?').get(parsedId);
-      if (tierRow?.item_id) {
-        const totalStock = dbPrepare('SELECT COALESCE(SUM(quantity), 0) as total FROM item_price_tiers WHERE item_id = ? AND quantity > 0').get(tierRow.item_id)?.total || 0;
-        dbPrepare('UPDATE items SET current_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(totalStock, tierRow.item_id);
-      }
-
+      const { error } = await getSupabase()
+        .from('item_price_tiers')
+        .update({
+          quantity: numQty,
+          unit_price: numPrice,
+          currency: curr,
+          conversion_rate: convRate,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', parsedId);
+      if (error) throw error;
       return true;
-    } catch (e) {
-      console.warn('[ItemPriceTiersRepo] Local updateTier error:', e.message);
-      return false;
     }
+
+    dbPrepare(
+      'UPDATE item_price_tiers SET quantity = ?, unit_price = ?, currency = ?, conversion_rate = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    ).run(numQty, numPrice, curr, convRate, parsedId);
+    return true;
   }
 };
 

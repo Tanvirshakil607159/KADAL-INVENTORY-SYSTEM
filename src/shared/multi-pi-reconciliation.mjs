@@ -109,6 +109,16 @@ async function fetchAllRows(queryFactory, pageSize = 1000) {
   return all;
 }
 
+/** Same, for extra details that must not stop the main record from loading. */
+async function fetchOptionalRows(queryFactory) {
+  try {
+    return await fetchAllRows(queryFactory);
+  } catch (err) {
+    console.warn('[MultiPi] Could not read PI details:', err?.message);
+    return [];
+  }
+}
+
 export async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
   if (!supabase || !challansInput) return challansInput;
   const isSingle = !Array.isArray(challansInput);
@@ -126,10 +136,11 @@ export async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
     }
   }
 
-  const { data: allPis } = await supabase
+  const allPis = await fetchOptionalRows(() => supabase
     .from('proforma_invoices')
     .select('id, pi_number, status')
-    .neq('status', 'CANCELLED');
+    .neq('status', 'CANCELLED')
+    .order('id'));
   const piById = new Map((allPis || []).map((p) => [Number(p.id), p]));
 
   const piItemById = new Map();
@@ -137,10 +148,11 @@ export async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
     const ids = Array.from(piItemIds);
     for (let i = 0; i < ids.length; i += 400) {
       const chunk = ids.slice(i, i + 400);
-      const { data: rows } = await supabase
+      const rows = await fetchOptionalRows(() => supabase
         .from('proforma_invoice_items')
         .select('id, pi_id, item_id')
-        .in('id', chunk);
+        .in('id', chunk)
+        .order('id'));
       for (const r of rows || []) piItemById.set(Number(r.id), r);
     }
   }
@@ -150,10 +162,11 @@ export async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
     const ids = Array.from(unlinkedItemIds);
     for (let i = 0; i < ids.length; i += 400) {
       const chunk = ids.slice(i, i + 400);
-      const { data: rows } = await supabase
+      const rows = await fetchOptionalRows(() => supabase
         .from('proforma_invoice_items')
         .select('id, pi_id, item_id')
-        .in('item_id', chunk);
+        .in('item_id', chunk)
+        .order('id'));
       for (const r of rows || []) {
         if (!piById.has(Number(r.pi_id))) continue;
         const key = Number(r.item_id);
@@ -233,12 +246,13 @@ export async function resolveMultiPiForItemsCloud(supabase, items = [], explicit
   const piItemById = new Map();
 
   if (supabase && itemIds.length > 0) {
-    const { data: rows } = await supabase
+    const rows = await fetchOptionalRows(() => supabase
       .from('proforma_invoice_items')
       .select('id, pi_id, item_id, proforma_invoices!inner(id, status)')
       .in('item_id', itemIds)
       .neq('proforma_invoices.status', 'CANCELLED')
-      .order('pi_id', { ascending: false });
+      .order('pi_id', { ascending: false })
+      .order('id'));
 
     for (const r of rows || []) {
       piItemById.set(Number(r.id), r);
@@ -301,22 +315,24 @@ export async function fetchCandidateChallanItemsForPisCloud(supabase, piItemsLis
 
   for (let i = 0; i < piItemIds.length; i += 300) {
     const chunk = piItemIds.slice(i, i + 300);
-    const { data: rows } = await supabase
+    const rows = await fetchAllRows(() => supabase
       .from('challan_items')
       .select(selectCols)
       .in('pi_item_id', chunk)
-      .eq('challans.status', 'ACTIVE');
+      .eq('challans.status', 'ACTIVE')
+      .order('id'));
     for (const r of rows || []) ciMap.set(Number(r.id), r);
   }
 
   for (let i = 0; i < invItemIds.length; i += 300) {
     const chunk = invItemIds.slice(i, i + 300);
-    const { data: rows } = await supabase
+    const rows = await fetchAllRows(() => supabase
       .from('challan_items')
       .select(selectCols)
       .is('pi_item_id', null)
       .in('item_id', chunk)
-      .eq('challans.status', 'ACTIVE');
+      .eq('challans.status', 'ACTIVE')
+      .order('id'));
     for (const r of rows || []) ciMap.set(Number(r.id), r);
   }
 
@@ -347,23 +363,25 @@ export async function syncAffectedPisCloud(supabase, piIds = []) {
       if (piItemIds.length > 0) {
         for (let i = 0; i < piItemIds.length; i += 300) {
           const chunk = piItemIds.slice(i, i + 300);
-          const { data: rows } = await supabase
+          const rows = await fetchAllRows(() => supabase
             .from('challan_items')
             .select('id, challan_id, item_id, pi_item_id, quantity, received_quantity, challans!inner(id, challan_number, status)')
             .in('pi_item_id', chunk)
-            .eq('challans.status', 'ACTIVE');
+            .eq('challans.status', 'ACTIVE')
+            .order('id'));
           for (const r of rows || []) ciMap.set(Number(r.id), r);
         }
       }
       if (invItemIds.length > 0) {
         for (let i = 0; i < invItemIds.length; i += 300) {
           const chunk = invItemIds.slice(i, i + 300);
-          const { data: rows } = await supabase
+          const rows = await fetchAllRows(() => supabase
             .from('challan_items')
             .select('id, challan_id, item_id, pi_item_id, quantity, received_quantity, challans!inner(id, challan_number, status)')
             .is('pi_item_id', null)
             .in('item_id', chunk)
-            .eq('challans.status', 'ACTIVE');
+            .eq('challans.status', 'ACTIVE')
+            .order('id'));
           for (const r of rows || []) ciMap.set(Number(r.id), r);
         }
       }
@@ -384,8 +402,10 @@ export async function syncAffectedPisCloud(supabase, piIds = []) {
       if (recon.is100PercentReceived) newStatus = 'DELIVERED';
       else if (recon.totalReceived > 0) newStatus = 'PARTIALLY_DELIVERED';
       else if (recon.totalDispatched > 0) newStatus = 'IN_PRODUCTION';
+      // Its last challan was cancelled or deleted: nothing is on the way any more
+      else if (['IN_PRODUCTION', 'PARTIALLY_DELIVERED', 'DELIVERED'].includes(pi.status)) newStatus = 'APPROVED';
 
-      await supabase
+      const { error: syncErr } = await supabase
         .from('proforma_invoices')
         .update({
           challan_ids: sortedChallanIds,
@@ -394,6 +414,7 @@ export async function syncAffectedPisCloud(supabase, piIds = []) {
           updated_at: new Date().toISOString(),
         })
         .eq('id', pid);
+      if (syncErr) throw syncErr;
     } catch (err) {
       console.warn(`[syncAffectedPisCloud] Failed syncing PI #${pid}:`, err?.message);
     }

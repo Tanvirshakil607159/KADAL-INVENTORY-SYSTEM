@@ -55,15 +55,8 @@ export default function Sidebar() {
       clearNotificationDot(itemId);
       // Also clear from localStorage
       const unseenDots = JSON.parse(localStorage.getItem('unseen_dots') || '{}');
-      // Map sidebar items to their dot key
-      if (itemId === 'challan') {
-        delete unseenDots['challan'];
-        clearNotificationDot('challan');
-      } else if (itemId === 'inventory') {
-        delete unseenDots['inventory'];
-      } else if (itemId === 'gate-pass') {
-        delete unseenDots['gate-pass'];
-      }
+      // Without this the 30-second check would switch the dot on again
+      delete unseenDots[itemId];
       localStorage.setItem('unseen_dots', JSON.stringify(unseenDots));
     }
   };

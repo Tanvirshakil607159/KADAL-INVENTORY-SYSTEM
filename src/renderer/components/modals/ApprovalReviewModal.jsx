@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import useStore from '../../store/useStore';
 import { Clock, CheckCircle, XCircle, Edit2, Download, FileText, Printer, Eye, List, UserCheck } from 'lucide-react';
 import ProformaInvoicePrintView from '../finance/ProformaInvoicePrintView';
@@ -18,6 +18,18 @@ export default function ApprovalReviewModal({ data, onSaved }) {
   const [piTab, setPiTab] = useState('preview');
   const [editingPi, setEditingPi] = useState(false);
   const [savingPi, setSavingPi] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const decidingRef = useRef(false); // stops a double click before the buttons are redrawn
+
+  const decideOnce = async (action) => {
+    if (decidingRef.current) return;
+    decidingRef.current = true;
+    setDeciding(true);
+    try { await action(); } finally {
+      decidingRef.current = false;
+      setDeciding(false);
+    }
+  };
   const canEditPi = isPi && isAdmin && selectedRequest.status === 'PENDING' && !piData?.isBilled;
 
   const handleSavePi = async (form) => {
@@ -335,11 +347,11 @@ export default function ApprovalReviewModal({ data, onSaved }) {
           <button className="btn btn-outline" onClick={closeModal}>{selectedRequest.status === 'PENDING' ? 'Later' : 'Close'}</button>
           {selectedRequest.status === 'PENDING' && isAdmin && !editingPi && (
             <>
-              <button className="btn btn-danger" onClick={handleReject}>
+              <button className="btn btn-danger" onClick={() => decideOnce(handleReject)} disabled={deciding}>
                 <XCircle size={16} /> Reject Request
               </button>
-              <button className="btn btn-primary" onClick={handleApprove}>
-                <CheckCircle size={16} /> Approve & Execute
+              <button className="btn btn-primary" onClick={() => decideOnce(handleApprove)} disabled={deciding}>
+                <CheckCircle size={16} /> {deciding ? 'Working...' : 'Approve & Execute'}
               </button>
             </>
           )}

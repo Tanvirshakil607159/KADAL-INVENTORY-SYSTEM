@@ -2,6 +2,7 @@ import SearchableSelect from '../components/ui/SearchableSelect';
 import React, { useState, useEffect, useCallback } from 'react';
 import useStore from '../store/useStore';
 import { ClipboardList, Plus, Trash2, FileText, FileSpreadsheet, Search, CheckCircle, XCircle, Ban, Package, Eye, ChevronRight } from 'lucide-react';
+import { todayLocal } from '../utils/localDate';
 
 const STATUS_STYLES = {
   PENDING:   { badge: 'badge-warning', label: 'PENDING' },
@@ -26,7 +27,7 @@ export default function RequisitionPage() {
   const [filterSearch, setFilterSearch] = useState('');
 
   // Form state
-  const [form, setForm] = useState({ requesterName: '', department: '', purpose: '', notes: '', requisitionDate: new Date().toISOString().split('T')[0], recipientId: '' });
+  const [form, setForm] = useState({ requesterName: '', department: '', purpose: '', notes: '', requisitionDate: todayLocal(), recipientId: '' });
   const [formItems, setFormItems] = useState([]);
   const [allItems, setAllItems] = useState([]);
   const [recipients, setRecipients] = useState([]);
@@ -67,7 +68,7 @@ export default function RequisitionPage() {
   };
 
   const openForm = () => { loadFormData(); setView('form'); };
-  const cancelForm = () => { setView('list'); setFormItems([]); setForm({ requesterName: '', department: '', purpose: '', notes: '', requisitionDate: new Date().toISOString().split('T')[0], recipientId: '' }); };
+  const cancelForm = () => { setView('list'); setFormItems([]); setForm({ requesterName: '', department: '', purpose: '', notes: '', requisitionDate: todayLocal(), recipientId: '' }); };
 
   const updateFormItem = (idx, field, value) => {
     const upd = [...formItems];

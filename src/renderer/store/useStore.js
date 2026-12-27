@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { applyTheme, readTheme } from '../theme';
 import { applyMotion, readMotion } from '../motion';
+import { todayLocal } from '../utils/localDate';
 
 const savedUser = sessionStorage.getItem('kadal_user');
 const initialUser = savedUser ? JSON.parse(savedUser) : null;
@@ -37,18 +38,9 @@ function persistTabs(tabs, activeTabId, currentPage) {
 
 const initialTabState = readInitialTabState();
 
-const SNOW_STORAGE_KEY = 'kadal_snow';
-
-function readSnowEnabled() {
-  try {
-    const enabled = localStorage.getItem(SNOW_STORAGE_KEY) !== 'false';
-    document.documentElement.classList.toggle('has-snow', enabled);
-    return enabled;
-  } catch {
-    document.documentElement.classList.add('has-snow');
-    return true;
-  }
-}
+// Setters take a value, or a function of the previous value like React's setState
+const applyUpdate = (next, prev) => (typeof next === 'function' ? next(prev) : next);
+let lastToastId = 0;
 
 const useStore = create((set, get) => ({
   // Appearance is a preference on this device, independent of company settings.
@@ -56,16 +48,6 @@ const useStore = create((set, get) => ({
   setTheme: (theme, persist = true) => set({ theme: applyTheme(theme, persist) }),
   motionEnabled: applyMotion(readMotion(), false),
   setMotionEnabled: (enabled, persist = true) => set({ motionEnabled: applyMotion(enabled, persist) }),
-  snowEnabled: readSnowEnabled(),
-  setSnowEnabled: (enabled, persist = true) => {
-    const val = !!enabled;
-    document.documentElement.classList.toggle('has-snow', val);
-    if (persist) {
-      try { localStorage.setItem(SNOW_STORAGE_KEY, val ? 'true' : 'false'); }
-      catch {}
-    }
-    set({ snowEnabled: val });
-  },
 
   // Auth
   user: initialUser,
@@ -173,14 +155,14 @@ const useStore = create((set, get) => ({
   // Toast notifications
   toasts: [],
   addToast: (type, message) => {
-    const id = Date.now();
+    const id = ++lastToastId;
     set((state) => ({ toasts: [...state.toasts, { id, type, message }] }));
     setTimeout(() => {
       set((state) => ({ toasts: state.toasts.filter(t => t.id !== id) }));
     }, 4000);
   },
 
-  // Confirm dialog
+  // Confirm dialog. With `inputLabel` it also asks for a text and resolves to that text (or false).
   confirmDialog: null,
   showConfirm: (config) => new Promise((resolve) => {
     set({ confirmDialog: { ...config, resolve } });
@@ -229,23 +211,23 @@ const useStore = create((set, get) => ({
   // Challan Creation State (Persistent across modules)
   challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' },
   challanItems: [],
-  setChallanForm: (form) => set({ challanForm: form }),
-  setChallanItems: (items) => set({ challanItems: items }),
+  setChallanForm: (form) => set((state) => ({ challanForm: applyUpdate(form, state.challanForm) })),
+  setChallanItems: (items) => set((state) => ({ challanItems: applyUpdate(items, state.challanItems) })),
   clearChallan: () => set({ challanForm: { receiverId: '', receiverName: '', receiverContact: '', receiverAddress: '', truckNumber: '', notes: '' }, challanItems: [] }),
 
   // Issue Module State
   issueForm: { 
     issueType: 'FACTORY', recipientId: '', recipientName: '', 
-    issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '', 
+    issueDate: todayLocal(), expectedReturnDate: '', 
     remarks: '', attachmentPath: '' 
   },
   issueItems: [],
-  setIssueForm: (form) => set({ issueForm: form }),
-  setIssueItems: (items) => set({ issueItems: items }),
+  setIssueForm: (form) => set((state) => ({ issueForm: applyUpdate(form, state.issueForm) })),
+  setIssueItems: (items) => set((state) => ({ issueItems: applyUpdate(items, state.issueItems) })),
   clearIssue: () => set({ 
     issueForm: { 
       issueType: 'FACTORY', recipientId: '', recipientName: '', 
-      issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '', 
+      issueDate: todayLocal(), expectedReturnDate: '', 
       remarks: '', attachmentPath: '' 
     }, 
     issueItems: [] 

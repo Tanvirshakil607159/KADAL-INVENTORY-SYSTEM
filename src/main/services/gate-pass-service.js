@@ -12,7 +12,9 @@ const GatePassService = {
     const gp = await GatePassRepo.getById(id);
     if (gp) {
       const challanIds = typeof gp.challan_ids === 'string' ? JSON.parse(gp.challan_ids) : gp.challan_ids;
-      gp.challans = await Promise.all(challanIds.map(cid => ChallansRepo.getById(cid)));
+      // A challan may have been deleted since; the gate pass must still open with the others
+      const challans = await Promise.all((challanIds || []).map(cid => ChallansRepo.getById(cid).catch(() => null)));
+      gp.challans = challans.filter(Boolean);
     }
     return gp;
   },
@@ -61,7 +63,7 @@ const GatePassService = {
         });
         break; // Success
       } catch (err) {
-        if (err.message.includes('already exists') && attempts < 4) {
+        if (/already exists|duplicate key/i.test(err.message) && attempts < 4) {
           attempts++;
           console.warn(`[GatePassService] Gate Pass number collision: "${gatePassNumber}" taken. Retrying (${attempts}/5)...`);
           continue;

@@ -11,6 +11,20 @@ const {
   computePiFulfillment,
   fetchCandidateChallanItemsForPisCloud,
 } = require('../../../shared/multi-pi-reconciliation');
+const { fetchAllRows } = require('../../utils/cloud-fetch');
+
+// Statuses the app sets by itself from challan deliveries
+const DELIVERY_STATUSES = ['IN_PRODUCTION', 'PARTIALLY_DELIVERED', 'DELIVERED'];
+
+/** Turn a refused cloud write into a message the user can act on. */
+function cloudWriteError(error) {
+  if (error?.code === '23514' && /status/i.test(error.message || '')) {
+    return new Error('The cloud database does not accept this PI status yet. Run supabase_fix_2026_12.sql in Supabase, then try again.');
+  }
+  const err = new Error(`Not saved to the cloud: ${error?.message || 'unknown error'}`);
+  err.code = error?.code;
+  return err;
+}
 
 function fetchCandidateChallanItemsSqlite(piItems = []) {
   const piItemIds = [...new Set((piItems || []).map(p => Number(p.id)).filter(Boolean))];
@@ -305,13 +319,14 @@ async function saveTrackedSequence(seqKey, nextSeq) {
 
 async function syncSavedSequence(piNumber, billNumber) {
   if (piNumber) {
-    const parts = (piNumber || '').split('/');
+    const isSubNo = /^SC\//i.test(piNumber);
+    const parts = piNumber.split('/').slice(isSubNo ? 1 : 0);
     if (parts.length >= 4) {
       const prefix = parts[0];
       const year = parts[2];
       const seq = parseInt(parts[3], 10);
       if (!isNaN(seq) && prefix && year) {
-        const seqKey = `seq:pi:${prefix}:${year}`;
+        const seqKey = isSubNo ? `seq:sc_pi:${prefix}:${year}` : `seq:pi:${prefix}:${year}`;
         const current = await getTrackedSequence(seqKey);
         if (seq >= current) {
           await saveTrackedSequence(seqKey, seq);
@@ -351,15 +366,15 @@ const FinanceRepo = {
           users!proforma_invoices_created_by_fkey (full_name),
           recipients (name, receiver_address),
           proforma_invoice_items (*)
-        `).order('pi_date', { ascending: false }).limit(500);
+        `).order('pi_date', { ascending: false });
 
         if (filters.status) query = query.eq('status', filters.status);
         if (filters.recipientId) query = query.eq('recipient_id', filters.recipientId);
         if (filters.dateFrom) query = query.gte('pi_date', dayStartIso(filters.dateFrom));
         if (filters.dateTo) query = query.lte('pi_date', dayEndIso(filters.dateTo));
 
-        const { data, error } = await query;
-        if (error) throw error;
+        // Pages of 200: every PI brings its item lines along
+        const data = await fetchAllRows(query, { pageSize: 200 });
 
         const allPiLines = (data || []).flatMap(p => p.proforma_invoice_items || []);
         let challanItemsData = [];
@@ -437,7 +452,6 @@ const FinanceRepo = {
       LEFT JOIN users u ON pi.created_by = u.id
       ${w}
       ORDER BY pi.pi_date DESC, pi.id DESC
-      LIMIT 500
     `;
     const rows = dbPrepare(sql).all(...params);
 
@@ -588,10 +602,13 @@ const FinanceRepo = {
     const isSubPi = Boolean(data.isSubcontract || data.is_subcontract || /^SC\//i.test(piNumber || ''));
     finalNotes = encodeSubcontractText(finalNotes, isSubPi) || '';
 
+    await this.assertBillNumberFree(billNumber);
+
     if (isCloudEnabled()) {
+      let headerId = null;
       try {
         const supabase = getSupabase();
-        const { data: insertedPi, error: piErr } = await supabase.from('proforma_invoices').insert([{
+        const header = {
           pi_number: piNumber,
           bill_number: billNumber || null,
           pi_date: piDate || new Date().toISOString(),
@@ -620,11 +637,16 @@ const FinanceRepo = {
           status: safeStatus,
           notes: finalNotes || null,
           created_by: createdBy || null
-        }]).select().single();
-
+        };
+        let { data: insertedPi, error: piErr } = await supabase.from('proforma_invoices').insert([header]).select().single();
+        if (piErr?.code === '23514' && safeStatus === 'APPROVED') {
+          // Older cloud databases only know ACTIVE / CANCELLED / PAID; ACTIVE means the same here
+          ({ data: insertedPi, error: piErr } = await supabase.from('proforma_invoices').insert([{ ...header, status: 'ACTIVE' }]).select().single());
+        }
         if (piErr) throw piErr;
 
         const piId = insertedPi.id;
+        headerId = piId;
 
         if (normalizedItems.length > 0) {
           const itemRows = normalizedItems.map(it => ({
@@ -648,7 +670,10 @@ const FinanceRepo = {
         await syncSavedSequence(piNumber, billNumber);
         return { id: piId, piNumber };
       } catch (cloudErr) {
-        console.warn('[FinanceRepo] Cloud create failed, falling back to SQLite:', cloudErr.message);
+        // Never save only on this PC: the PI would be invisible to everyone else.
+        // Remove the header if its item lines could not be saved.
+        if (headerId) await getSupabase().from('proforma_invoices').delete().eq('id', headerId);
+        throw cloudWriteError(cloudErr);
       }
     }
 
@@ -793,6 +818,7 @@ const FinanceRepo = {
     } else if (data && (data.purchaseNumber !== undefined || data.purchaseNo !== undefined) && existingSub) {
       // keep existing notes intact
     }
+    if (data.billNumber) await this.assertBillNumberFree(data.billNumber, id);
     const hasItems = Array.isArray(data.items);
     const normalizedItems = hasItems ? data.items.map((it, idx) => normalizePiItem(it, idx)) : [];
 
@@ -808,8 +834,9 @@ const FinanceRepo = {
         if (data.totalQuantity !== undefined) updateData.total_quantity = Number(data.totalQuantity);
         updateData.updated_at = new Date().toISOString();
 
-        const { error } = await supabase.from('proforma_invoices').update(updateData).eq('id', id);
+        const { data: updatedRows, error } = await supabase.from('proforma_invoices').update(updateData).eq('id', id).select('id');
         if (error) throw error;
+        if (!updatedRows || updatedRows.length === 0) throw new Error('the PI was not found or you may not change it');
 
         if (hasItems) {
           const { data: existingRows, error: exErr } = await supabase
@@ -832,7 +859,8 @@ const FinanceRepo = {
 
           const removedIds = (existingRows || []).map(r => r.id).filter(rid => !keptIds.has(String(rid)));
           if (removedIds.length > 0) {
-            await supabase.from('challan_items').update({ pi_item_id: null }).in('pi_item_id', removedIds);
+            const { error: unlinkErr } = await supabase.from('challan_items').update({ pi_item_id: null }).in('pi_item_id', removedIds);
+            if (unlinkErr) throw unlinkErr;
             const { error: delErr } = await supabase.from('proforma_invoice_items').delete().in('id', removedIds);
             if (delErr) throw delErr;
           }
@@ -845,7 +873,7 @@ const FinanceRepo = {
         await syncSavedSequence(data.piNumber, data.billNumber);
         return true;
       } catch (cloudErr) {
-        console.warn('[FinanceRepo] Cloud update failed, falling back to SQLite:', cloudErr.message);
+        throw cloudWriteError(cloudErr);
       }
     }
 
@@ -909,43 +937,58 @@ const FinanceRepo = {
     const itemIds = (old?.items || []).map(i => i.id).filter(Boolean);
 
     if (isCloudEnabled()) {
+      const sb = getSupabase();
+      const run = async (query) => {
+        const { data, error } = await query;
+        if (error) throw cloudWriteError(error);
+        return data;
+      };
+      const undo = []; // the cloud has no rollback, so a refused step puts the earlier ones back
       try {
-        const sb = getSupabase();
-        // 1. Unlink challans
-        await sb.from('challans').update({ pi_id: null }).eq('pi_id', id);
-        // 2. Unlink challan items
-        if (itemIds.length > 0) {
-          await sb.from('challan_items').update({ pi_item_id: null }).in('pi_item_id', itemIds);
+        const linkedChallans = await run(sb.from('challans').update({ pi_id: null }).eq('pi_id', id).select('id'));
+        if (linkedChallans?.length) {
+          undo.push(() => sb.from('challans').update({ pi_id: id }).in('id', linkedChallans.map(c => c.id)));
         }
-        // 3. Delete items
-        await sb.from('proforma_invoice_items').delete().eq('pi_id', id);
-        // 4. Delete PI
-        const { error } = await sb.from('proforma_invoices').delete().eq('id', id);
-        if (error) throw error;
-      } catch (cloudErr) {
-        console.warn('[FinanceRepo] Cloud delete failed, falling back to SQLite:', cloudErr.message);
+        if (itemIds.length > 0) {
+          const linkedLines = await run(sb.from('challan_items').select('id, pi_item_id').in('pi_item_id', itemIds));
+          await run(sb.from('challan_items').update({ pi_item_id: null }).in('pi_item_id', itemIds));
+          for (const line of linkedLines || []) {
+            undo.push(() => sb.from('challan_items').update({ pi_item_id: line.pi_item_id }).eq('id', line.id));
+          }
+        }
+        const lines = await run(sb.from('proforma_invoice_items').delete().eq('pi_id', id).select('*'));
+        if (lines?.length) undo.push(() => sb.from('proforma_invoice_items').insert(lines));
+        const deletedRows = await run(sb.from('proforma_invoices').delete().eq('id', id).select('id'));
+        if (!deletedRows || deletedRows.length === 0) throw new Error('The PI was not deleted: it was not found or you may not delete it.');
+      } catch (err) {
+        for (const step of undo.reverse()) {
+          const { error } = await step();
+          if (error) console.error('[FinanceRepo] Could not restore after a refused delete:', error.message);
+        }
+        throw err;
       }
-    }
-
-    // Local SQLite cleanup
-    try {
+    } else {
       dbPrepare('UPDATE challans SET pi_id = NULL WHERE pi_id = ?').run(id);
+      for (const itemId of itemIds) {
+        dbPrepare('UPDATE challan_items SET pi_item_id = NULL WHERE pi_item_id = ?').run(itemId);
+      }
       dbPrepare('DELETE FROM proforma_invoice_items WHERE pi_id = ?').run(id);
       dbPrepare('DELETE FROM proforma_invoices WHERE id = ?').run(id);
-    } catch (e) {
-      console.warn('[FinanceRepo] Local delete warning:', e.message);
     }
 
     // Recalculate and restore sequence counter if deleted PI was the highest sequence
     try {
       if (piNumber) {
-        const parts = piNumber.split('/');
+        // "PREFIX/KADAL/2026/7", or "SC/PREFIX/KADAL/2026/7" for subcontract
+        const isSubNo = /^SC\//i.test(piNumber);
+        const parts = piNumber.split('/').slice(isSubNo ? 1 : 0);
         if (parts.length >= 4) {
           const prefix = parts[0];
           const year = parts[2];
           const deletedSeq = parseInt(parts[3], 10);
-          const seqKey = `seq:pi:${prefix}:${year}`;
-          const pattern = `${prefix}/KADAL/${year}/%`;
+          const seqKey = isSubNo ? `seq:sc_pi:${prefix}:${year}` : `seq:pi:${prefix}:${year}`;
+          const pattern = `${isSubNo ? 'SC/' : ''}${prefix}/KADAL/${year}/%`;
+          const seqIdx = isSubNo ? 4 : 3;
 
           let maxDbSeq = 0;
           if (isCloudEnabled()) {
@@ -956,8 +999,8 @@ const FinanceRepo = {
                 .ilike('pi_number', pattern);
               (data || []).forEach(row => {
                 const p = (row.pi_number || '').split('/');
-                if (p.length >= 4) {
-                  const s = parseInt(p[3], 10);
+                if (p.length > seqIdx) {
+                  const s = parseInt(p[seqIdx], 10);
                   if (!isNaN(s) && s > maxDbSeq) maxDbSeq = s;
                 }
               });
@@ -968,8 +1011,8 @@ const FinanceRepo = {
             const rows = dbPrepare(`SELECT pi_number FROM proforma_invoices WHERE pi_number LIKE ?`).all(pattern);
             rows.forEach(row => {
               const p = (row.pi_number || '').split('/');
-              if (p.length >= 4) {
-                const s = parseInt(p[3], 10);
+              if (p.length > seqIdx) {
+                const s = parseInt(p[seqIdx], 10);
                 if (!isNaN(s) && s > maxDbSeq) maxDbSeq = s;
               }
             });
@@ -990,6 +1033,22 @@ const FinanceRepo = {
     return true;
   },
 
+  /** Two PIs must not carry the same Commercial Bill number. */
+  async assertBillNumberFree(billNumber, exceptPiId = null) {
+    const number = String(billNumber || '').trim();
+    if (!number) return;
+    let rows;
+    if (isCloudEnabled()) {
+      const { data, error } = await getSupabase().from('proforma_invoices').select('id, pi_number').eq('bill_number', number).limit(5);
+      if (error) throw cloudWriteError(error);
+      rows = data || [];
+    } else {
+      rows = dbPrepare('SELECT id, pi_number FROM proforma_invoices WHERE bill_number = ?').all(number);
+    }
+    const clash = rows.find(r => String(r.id) !== String(exceptPiId));
+    if (clash) throw new Error(`Bill Number "${number}" is already used by PI ${clash.pi_number}`);
+  },
+
   async getNextNumber(applicantName, options = {}) {
     const isSub = Boolean(options?.subcontract);
     const year = new Date().getFullYear();
@@ -1002,10 +1061,10 @@ const FinanceRepo = {
     let maxDbSeq = 0;
     if (isCloudEnabled()) {
       try {
-        const { data } = await getSupabase()
+        const data = await fetchAllRows(getSupabase()
           .from('proforma_invoices')
           .select('pi_number')
-          .ilike('pi_number', pattern);
+          .ilike('pi_number', pattern));
 
         (data || []).forEach(row => {
           const parts = (row.pi_number || '').split('/');
@@ -1185,10 +1244,10 @@ const FinanceRepo = {
     const used = new Set();
     if (isCloudEnabled()) {
       try {
-        const { data } = await getSupabase()
+        const data = await fetchAllRows(getSupabase()
           .from('proforma_invoices')
           .select('challan_ids')
-          .neq('status', 'CANCELLED');
+          .neq('status', 'CANCELLED'));
 
         (data || []).forEach(row => {
           try {
@@ -1287,18 +1346,18 @@ const FinanceRepo = {
       newStatus = 'PARTIALLY_DELIVERED';
     } else if (recon.totalDispatched > 0) {
       newStatus = 'IN_PRODUCTION';
+    } else if (DELIVERY_STATUSES.includes(pi.status)) {
+      // Its last challan was cancelled or deleted: nothing is on the way any more
+      newStatus = 'APPROVED';
     }
 
-    if (newStatus) {
+    if (newStatus && newStatus !== pi.status) {
       if (isCloudEnabled()) {
-        try {
-          await getSupabase().from('proforma_invoices').update({ 
-            status: newStatus, 
-            updated_at: new Date().toISOString() 
-          }).eq('id', id);
-        } catch (e) {
-          console.warn('[FinanceRepo] Cloud checkAndUpdatePiStatus failed:', e.message);
-        }
+        const { error } = await getSupabase().from('proforma_invoices').update({ 
+          status: newStatus, 
+          updated_at: new Date().toISOString() 
+        }).eq('id', id);
+        if (error) console.warn('[FinanceRepo] Cloud checkAndUpdatePiStatus failed:', error.message);
       } else {
         dbPrepare(`UPDATE proforma_invoices SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(newStatus, id);
       }

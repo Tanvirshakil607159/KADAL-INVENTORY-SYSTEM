@@ -102,7 +102,14 @@ export default function NotificationManager() {
 
     // Check every 30 seconds
     const interval = setInterval(checkNotifications, 30000);
-    return () => clearInterval(interval);
+    // ...and as soon as another PC adds or decides a request
+    const stopListening = window.kadal.cloud?.onDataChanged?.((change) => {
+      if (change?.table === 'approvals') checkNotifications();
+    });
+    return () => {
+      clearInterval(interval);
+      if (typeof stopListening === 'function') stopListening();
+    };
   }, [user, addToast, setNotificationDot]);
 
   return null;

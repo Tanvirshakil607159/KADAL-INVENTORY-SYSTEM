@@ -120,6 +120,18 @@ function getWatermarkBase64() {
   return getLogoBase64();
 }
 
+// The PDF font has no Taka sign (it prints as an empty box), so write "Tk" instead
+function printableText(value) {
+  if (typeof value === 'string') return value.includes('৳') ? value.replace(/৳\s*/g, 'Tk ') : value;
+  if (Array.isArray(value)) return value.map(printableText);
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const copy = {};
+    for (const key of Object.keys(value)) copy[key] = printableText(value[key]);
+    return copy;
+  }
+  return value;
+}
+
 const PdfGenerator = {
 
   async generateChallanPdf(challan, settings = {}) {
@@ -1524,7 +1536,9 @@ const PdfGenerator = {
 
     return new Promise((resolve, reject) => {
       try {
-        const pdfDoc = pdfmake.createPdf(docDefinition);
+        // Built without a callback so that a broken image or bad cell throws here and reaches the
+        // screen; with a callback pdfmake loses the error and the screen waits forever.
+        const pdfDoc = pdfmake.createPdf(printableText(docDefinition)).getStream({});
         const userDataPath = (app && typeof app.getPath === 'function') ? app.getPath('userData') : require('os').tmpdir();
         const outputDir = path.join(userDataPath, 'exports');
         if (!fs.existsSync(outputDir)) {
@@ -1533,15 +1547,24 @@ const PdfGenerator = {
 
         const outputPath = path.join(outputDir, `${filename}-${Date.now()}.pdf`);
 
-        pdfDoc.getBuffer((buffer) => {
-          fs.writeFileSync(outputPath, buffer);
+        const chunks = [];
+        pdfDoc.on('data', (chunk) => chunks.push(chunk));
+        pdfDoc.on('error', reject);
+        pdfDoc.on('end', () => {
+          try {
+            fs.writeFileSync(outputPath, Buffer.concat(chunks));
+          } catch (err) {
+            reject(err);
+            return;
+          }
           if (shell && typeof shell.openPath === 'function') {
             shell.openPath(outputPath);
           }
           resolve({ success: true, path: outputPath });
         });
+        pdfDoc.end();
       } catch (err) {
-        reject(err);
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   },

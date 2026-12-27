@@ -11,9 +11,26 @@ function token() {
   return AuthService.getCurrentUser()?.sessionToken || null;
 }
 
+// Only a Super Admin may create, change or remove a Super Admin account
+async function assertMayManage(targetId, roleId) {
+  const me = AuthService.getCurrentUser();
+  if ((me?.roleName || me?.role_name) === 'Super Admin') return;
+  const denied = () => new Error('Only a Super Admin can manage Super Admin accounts.');
+  if (targetId) {
+    const target = await UsersRepo.getById(targetId);
+    if (target?.role_name === 'Super Admin') throw denied();
+  }
+  if (roleId) {
+    const RolesRepo = require('../database/repositories/roles');
+    const role = (await RolesRepo.getAll() || []).find(r => Number(r.id) === Number(roleId));
+    if (role?.name === 'Super Admin') throw denied();
+  }
+}
+
 const UserAccountService = {
   async createUser(data) {
     if (!data.username || !data.password) throw new Error('Username and password are required');
+    await assertMayManage(null, data.roleId);
     let id;
     if (token()) {
       id = await AccountRpc.saveUser(token(), {
@@ -39,6 +56,7 @@ const UserAccountService = {
   },
 
   async updateUser(id, data) {
+    await assertMayManage(id, data.roleId);
     if (token()) {
       const done = await AccountRpc.saveUser(token(), {
         id, password: data.password, fullName: data.fullName, roleId: data.roleId,
@@ -52,6 +70,7 @@ const UserAccountService = {
   },
 
   async toggleActive(id) {
+    await assertMayManage(id);
     if (token()) {
       const target = await UsersRepo.getById(id);
       if (!target) throw new Error('User not found');
@@ -63,6 +82,7 @@ const UserAccountService = {
   },
 
   async deleteUser(id) {
+    await assertMayManage(id);
     if (token()) {
       const done = await AccountRpc.deleteUser(token(), id);
       if (done !== undefined) return { success: true };

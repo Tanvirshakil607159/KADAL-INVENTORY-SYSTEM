@@ -3,6 +3,7 @@ import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import useStore from '../store/useStore';
 import PaginationBar from '../components/common/PaginationBar';
 import { Plus, Search, Package, ArrowUpDown, ArrowUp, ArrowDown, Printer, Edit2, Trash2, History } from 'lucide-react';
+import useCloudRefresh from '../hooks/useCloudRefresh';
 
 const PAGE_SIZE = 100;
 
@@ -72,10 +73,15 @@ export default function InventoryPage() {
     return sortedItems.slice(start, start + PAGE_SIZE);
   }, [sortedItems, currentPage]);
 
-  // Reset page when items or filters change
+  // Reset page when filters change
   useEffect(() => {
     setCurrentPage(0);
-  }, [items]);
+  }, [search, catFilter, styleFilter, orderFilter, purchaseFilter]);
+
+  // The list can get shorter (delete, or a change on another PC)
+  useEffect(() => {
+    if (currentPage > 0 && currentPage >= totalPages) setCurrentPage(Math.max(0, totalPages - 1));
+  }, [currentPage, totalPages]);
 
   // Load filter dropdowns on mount
   useEffect(() => {
@@ -98,7 +104,7 @@ export default function InventoryPage() {
     loadFilters();
   }, []);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async ({ silent = false } = {}) => {
     // Only search when user has entered a query or selected a filter
     const hasFilters = search || catFilter || styleFilter || orderFilter || purchaseFilter;
     if (!hasFilters) {
@@ -106,7 +112,7 @@ export default function InventoryPage() {
       setHasSearched(false);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     setHasSearched(true);
     try {
       const itemsRes = await window.kadal.items.getAll({ search, categoryId: catFilter || undefined, styleName: styleFilter || undefined, orderNumber: orderFilter || undefined, purchaseNo: purchaseFilter || undefined });
@@ -114,6 +120,8 @@ export default function InventoryPage() {
     } catch (e) { addToast('error', 'Failed to load data'); }
     setLoading(false);
   }, [search, catFilter, styleFilter, orderFilter, purchaseFilter]);
+
+  useCloudRefresh(['items'], loadData);
 
   // Re-search when filters change (but only if a search has been done or a filter is selected)
   useEffect(() => {

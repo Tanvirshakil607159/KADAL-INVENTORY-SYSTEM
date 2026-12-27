@@ -1,3 +1,4 @@
+import { loadPublishedConfig } from '../web/supabase-client';
 import ThemeToggle from '../components/common/ThemeToggle';
 import React, { useState, useEffect, useMemo } from 'react';
 import { CheckCircle2, Download, AlertTriangle, Shield, ShieldCheck, FileText, Phone, MapPin, User, Calendar, Info, RefreshCw, Hash, Clock, Building2, Package } from 'lucide-react';
@@ -74,34 +75,9 @@ export default function ChallanVerificationPage({ challanNumber }) {
         setLoading(true);
         setError(null);
 
-        // Fetch config.json from public root if url/key are not in storage/params (web fallback)
-        const urlParams = new URLSearchParams(window.location.search);
-        let hasParams = urlParams.get('u') && urlParams.get('k');
-        if (!hasParams && window.location.hash) {
-          const qIndex = window.location.hash.indexOf('?');
-          if (qIndex !== -1) {
-            const hashParams = new URLSearchParams(window.location.hash.substring(qIndex));
-            hasParams = hashParams.get('u') && hashParams.get('k');
-          }
-        }
+        // The web version reads its connection from config.json
+        if (window.kadal?.isWeb) await loadPublishedConfig();
 
-        if (!hasParams && !localStorage.getItem('supabase_url') && !sessionStorage.getItem('temp_supabase_url')) {
-          try {
-            console.log('[Verification] Fetching backend config from server...');
-            const configRes = await fetch('/config.json');
-            if (configRes.ok) {
-              const config = await configRes.json();
-              if (config.supabase_url && config.supabase_key) {
-                sessionStorage.setItem('temp_supabase_url', config.supabase_url);
-                sessionStorage.setItem('temp_supabase_key', config.supabase_key);
-                console.log('[Verification] Backend credentials loaded from config.json.');
-              }
-            }
-          } catch (configErr) {
-            console.warn('Failed to load local config.json:', configErr);
-          }
-        }
-        
         const [challanRes, settingsRes] = await Promise.all([
           window.kadal.challans.getByNumber(challanNumber),
           window.kadal.settings.getAll().catch(err => {

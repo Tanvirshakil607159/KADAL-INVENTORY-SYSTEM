@@ -1,5 +1,6 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { isSubcontractGatePass, matchesScope } = require('../../../shared/subcontract-utils');
+const { fetchAllRows } = require('../../utils/cloud-fetch');
 
 function seqAfterPrefix(number, head) {
   if (!number || !number.toUpperCase().startsWith(head.toUpperCase())) return NaN;
@@ -11,11 +12,10 @@ const GatePassRepo = {
     if (isCloudEnabled()) {
       let query = getSupabase().from('gate_passes').select(`
         *, users!gate_passes_created_by_fkey (full_name)
-      `).order('created_at', { ascending: false }).limit(500);
+      `).order('created_at', { ascending: false });
 
       if (filters.search) query = query.ilike('gate_pass_number', `%${filters.search}%`);
-      const { data, error } = await query;
-      if (error) throw error;
+      const data = await fetchAllRows(query);
       return data
         .map(gp => ({
           ...gp,
@@ -33,7 +33,7 @@ const GatePassRepo = {
       SELECT gp.*, u.full_name as created_by_name 
       FROM gate_passes gp 
       LEFT JOIN users u ON gp.created_by = u.id 
-      ${w} ORDER BY gp.created_at DESC LIMIT 500
+      ${w} ORDER BY gp.created_at DESC
     `).all(...params)
       .map(gp => ({
         ...gp,
@@ -96,7 +96,7 @@ const GatePassRepo = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       // 1. Get from confirmed gate passes (not rejected)
-      const { data: gpData } = await supabase.from('gate_passes').select('gate_pass_number, challan_ids');
+      const gpData = await fetchAllRows(supabase.from('gate_passes').select('gate_pass_number, challan_ids'));
       (gpData || []).forEach(row => {
         if (row.gate_pass_number && !row.gate_pass_number.endsWith('-REJ')) {
           try {
@@ -109,7 +109,7 @@ const GatePassRepo = {
       });
       
       // 2. Get from pending approval requests (skip the one being approved)
-      const { data: appData } = await supabase.from('approvals').select('id, data').eq('type', 'CREATE_GATE_PASS').eq('status', 'PENDING');
+      const appData = await fetchAllRows(supabase.from('approvals').select('id, data').eq('type', 'CREATE_GATE_PASS').eq('status', 'PENDING'));
       (appData || []).forEach(row => {
         if (excludeApprovalId && row.id == excludeApprovalId) return; // skip self
         try {
@@ -216,12 +216,14 @@ const GatePassRepo = {
   async clearGatePassHistory() {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      await supabase.from('gate_passes').delete().neq('id', 0);
-      await supabase.from('approvals').delete().eq('type', 'CREATE_GATE_PASS');
+      const { error: gpErr } = await supabase.from('gate_passes').delete().neq('id', 0);
+      if (gpErr) throw gpErr;
+      const { error: appErr } = await supabase.from('approvals').delete().eq('type', 'CREATE_GATE_PASS');
+      if (appErr) throw appErr;
+      return true;
     }
-    const { dbRun } = require('../connection');
-    dbRun('DELETE FROM gate_passes');
-    dbRun("DELETE FROM approvals WHERE type = 'CREATE_GATE_PASS'");
+    dbPrepare('DELETE FROM gate_passes').run();
+    dbPrepare("DELETE FROM approvals WHERE type = 'CREATE_GATE_PASS'").run();
     return true;
   }
 };

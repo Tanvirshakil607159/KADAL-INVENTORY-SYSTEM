@@ -7,6 +7,13 @@ export default function BackupPage() {
   const [backups, setBackups] = useState([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [usesCloud, setUsesCloud] = useState(false);
+
+  useEffect(() => {
+    window.kadal.settings.getAll().then((res) => {
+      if (res?.success) setUsesCloud(Boolean(res.data.supabase_url && res.data.supabase_key));
+    }).catch(() => {});
+  }, []);
 
   const loadBackups = async () => {
     setLoading(true);
@@ -46,6 +53,7 @@ export default function BackupPage() {
 
   const downloadBackup = async (b) => {
     const res = await window.kadal.backup.download(b.path);
+    if (res.data?.canceled) return;
     if (res.success) {
       addToast('success', `Backup saved to ${res.data.path}`);
     } else if (res.error) {
@@ -55,6 +63,14 @@ export default function BackupPage() {
 
   return (
     <div>
+      {usesCloud && (
+        <div className="card" role="note" style={{ marginBottom: 16, borderColor: 'var(--warning)' }}>
+          <strong>These backups do not include your cloud data.</strong>
+          <p className="text-muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+            This PC works with the Supabase cloud database. Items, challans, invoices and stock are stored there. A backup made here only holds this PC's local file (settings and old local data). To back up the cloud data, use your Supabase project's own backup.
+          </p>
+        </div>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 24 }}>
         <div className="card" style={{ textAlign: 'center', cursor: 'pointer' }} onClick={createBackup}>
           <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'var(--success-dim)', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px' }}>

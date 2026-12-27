@@ -8,6 +8,16 @@ import {
 } from 'lucide-react';
 import { ensureRendererSupabase } from '../web/supabase-client';
 import { enrichChallansWithMultiPiCloud } from '../../shared/multi-pi-reconciliation.mjs';
+import { todayLocal } from '../utils/localDate';
+import { canUseChallanReceipt } from '../utils/moduleNavigation';
+
+// Quantity to show as received on the slip. A saved 0 is a real answer: nothing was accepted.
+const slipReceivedQty = (challan, item) => {
+  if ((challan?.received_status || 'PENDING').toUpperCase() === 'PENDING') return 0;
+  return item.received_quantity === null || item.received_quantity === undefined
+    ? Number(item.quantity) || 0
+    : Number(item.received_quantity) || 0;
+};
 
 const DEFAULT_SLIP_COL_WIDTHS = {
   item: 260,
@@ -19,9 +29,7 @@ const DEFAULT_SLIP_COL_WIDTHS = {
 export default function ChallanReceiptPage() {
   const { addToast, user } = useStore();
   const userRole = user?.roleName || user?.role_name || '';
-  const isSuperAdmin = userRole === 'Super Admin';
-  const isRecipientRole = ['Challan Receipt User', 'Recipient', 'Recipient Portal'].includes(userRole);
-  const hasAccess = isSuperAdmin || isRecipientRole;
+  const hasAccess = canUseChallanReceipt(user);
 
   const [loading, setLoading] = useState(true);
   const [challans, setChallans] = useState([]);
@@ -34,7 +42,7 @@ export default function ChallanReceiptPage() {
   const [selectedChallan, setSelectedChallan] = useState(null);
   const [receivingItems, setReceivingItems] = useState([]);
   const [receiverName, setReceiverName] = useState('');
-  const [receivingDate, setReceivingDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [receivingDate, setReceivingDate] = useState(() => todayLocal());
   const [receiptNotes, setReceiptNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -178,7 +186,7 @@ export default function ChallanReceiptPage() {
       }
       setSelectedChallan(full);
       setReceiverName(user?.fullName || user?.username || 'Receiving Officer');
-      setReceivingDate(new Date().toISOString().split('T')[0]);
+      setReceivingDate(todayLocal());
       setReceiptNotes('');
 
       // Populate items with default received qty = quantity when pending, or saved received_quantity otherwise
@@ -251,7 +259,8 @@ export default function ChallanReceiptPage() {
 
       const res = await window.kadal.challans.receive(selectedChallan.id, payload);
       if (res?.success) {
-        addToast('success', `Challan ${selectedChallan.challan_number} marked as ${res.receivedStatus}!`);
+        const newStatus = res.data?.receivedStatus || res.receivedStatus;
+        addToast('success', `Challan ${selectedChallan.challan_number} ${newStatus ? `marked as ${newStatus}` : 'receipt saved'}!`);
         setSelectedChallan(null);
         await loadChallans();
       } else {
@@ -814,14 +823,16 @@ export default function ChallanReceiptPage() {
                           <div className="table-row-resizer no-print" onMouseDown={(e) => handleSlipRowMouseDown(rowKey, e)} title="Drag row height (↕)" />
                         </td>
                         <td style={{ padding: `${slipPaddingY}px 10px`, textAlign: 'right', fontWeight: 600, position: 'relative' }}>
-                          {it.received_quantity || it.quantity} {it.unit}
+                          {slipReceivedQty(viewingSlipChallan, it)} {it.unit}
                           <div className="table-row-resizer no-print" onMouseDown={(e) => handleSlipRowMouseDown(rowKey, e)} title="Drag row height (↕)" />
                         </td>
                         <td style={{ padding: `${slipPaddingY}px 10px`, textAlign: 'right', position: 'relative' }}>
-                          {Number(it.received_quantity || it.quantity) >= Number(it.quantity) ? (
+                          {(viewingSlipChallan.received_status || 'PENDING').toUpperCase() === 'PENDING' ? (
+                            <span style={{ color: 'var(--warning, #f59e0b)', fontWeight: 600 }}>Not received yet</span>
+                          ) : slipReceivedQty(viewingSlipChallan, it) >= Number(it.quantity) ? (
                             <span style={{ color: 'var(--success, #10b981)', fontWeight: 600 }}>Accepted</span>
                           ) : (
-                            <span style={{ color: 'var(--danger, #ef4444)', fontWeight: 600 }}>Shortage: {Number(it.quantity) - Number(it.received_quantity || 0)}</span>
+                            <span style={{ color: 'var(--danger, #ef4444)', fontWeight: 600 }}>Shortage: {Number(it.quantity) - slipReceivedQty(viewingSlipChallan, it)}</span>
                           )}
                           <div className="table-row-resizer no-print" onMouseDown={(e) => handleSlipRowMouseDown(rowKey, e)} title="Drag row height (↕)" />
                         </td>

@@ -1,5 +1,6 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
-const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const { dayStartIso, dayEndIso, dayStartSql, dayEndSql } = require('../../utils/date-range');
+const { fetchAllRows, orValue } = require('../../utils/cloud-fetch');
 
 const RequisitionsRepo = {
   // ==================== Requisitions ====================
@@ -19,11 +20,11 @@ const RequisitionsRepo = {
       if (filters.dateFrom) query = query.gte('requisition_date', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('requisition_date', dayEndIso(filters.dateTo));
       if (filters.search) {
-        query = query.or(`requisition_no.ilike.%${filters.search}%,requester_name.ilike.%${filters.search}%,department.ilike.%${filters.search}%`);
+        const s = orValue(`%${filters.search}%`);
+        query = query.or(`requisition_no.ilike.${s},requester_name.ilike.${s},department.ilike.${s}`);
       }
 
-      const { data, error } = await query;
-      if (error) throw error;
+      const data = await fetchAllRows(query);
       return data.map(r => ({
         ...r,
         created_by_name: r.users?.full_name,
@@ -135,7 +136,11 @@ const RequisitionsRepo = {
         notes: item.notes || null,
       }));
       const { error: iErr } = await supabase.from('requisition_items').insert(reqItems);
-      if (iErr) throw iErr;
+      if (iErr) {
+        // Don't leave a requisition without items behind
+        await supabase.from('requisitions').delete().eq('id', req.id);
+        throw iErr;
+      }
       return req.id;
     }
 
@@ -176,6 +181,33 @@ const RequisitionsRepo = {
       } else {
         dbPrepare('UPDATE requisitions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(status, id);
       }
+    }
+    return true;
+  },
+
+  /** Change the status only if it is still `fromStatus`. Returns false when someone else was first. */
+  async updateStatusFrom(id, fromStatus, status, approvedBy = null) {
+    if (isCloudEnabled()) {
+      const updates = { status, updated_at: new Date().toISOString() };
+      if (approvedBy !== null) updates.approved_by = approvedBy;
+      const { data, error } = await getSupabase().from('requisitions')
+        .update(updates).eq('id', id).eq('status', fromStatus).select('id');
+      if (error) throw error;
+      return (data || []).length > 0;
+    }
+    const row = dbPrepare('SELECT status FROM requisitions WHERE id = ?').get(id);
+    if (!row || row.status !== fromStatus) return false;
+    await this.updateStatus(id, status, approvedBy);
+    return true;
+  },
+
+  async updateLineApprovedQty(requisitionItemId, approvedQuantity) {
+    if (isCloudEnabled()) {
+      const { error } = await getSupabase().from('requisition_items')
+        .update({ approved_quantity: approvedQuantity }).eq('id', requisitionItemId);
+      if (error) throw error;
+    } else {
+      dbPrepare('UPDATE requisition_items SET approved_quantity = ? WHERE id = ?').run(approvedQuantity, requisitionItemId);
     }
     return true;
   },
@@ -227,9 +259,8 @@ const RequisitionsRepo = {
 
   async getNextNumber(prefix = 'REQ') {
     if (isCloudEnabled()) {
-      const { data, error } = await getSupabase().from('requisitions')
-        .select('requisition_no').like('requisition_no', `${prefix}-%`).order('requisition_no', { ascending: false });
-      if (error) throw error;
+      const data = await fetchAllRows(getSupabase().from('requisitions')
+        .select('requisition_no').like('requisition_no', `${prefix}-%`));
       let max = 0;
       (data || []).forEach(r => {
         const parts = r.requisition_no.split('-');

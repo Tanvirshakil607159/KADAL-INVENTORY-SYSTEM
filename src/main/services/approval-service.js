@@ -2,7 +2,28 @@ const ApprovalsRepo = require('../database/repositories/approvals');
 const AuditLogsRepo = require('../database/repositories/audit-logs');
 const AuthService = require('./auth-service');
 
+/**
+ * Same rule as the screens: Admin and Super Admin decide requests. A new item from a merchandiser
+ * (PENDING_ITEM) is first processed on the Pending Items page by the inventory team.
+ */
+function assertCanDecide(user, request) {
+  if (!user) throw new Error('Session expired. Please log in again.');
+  const role = user.roleName || user.role_name || '';
+  if (role === 'Admin' || role === 'Super Admin') return;
+  if (request.type === 'PENDING_ITEM' && role !== 'Merchandiser') return;
+  throw new Error('Only Admin or Super Admin can decide approval requests.');
+}
+
 const ApprovalService = {
+  /** Edit the details of a waiting request before deciding it. */
+  async updateData(id, data) {
+    const request = await ApprovalsRepo.getById(id);
+    if (!request) throw new Error('Approval request not found');
+    if (request.status !== 'PENDING') throw new Error('Request already processed');
+    assertCanDecide(AuthService.getCurrentUser(), request);
+    return await ApprovalsRepo.updateData(id, data);
+  },
+
   async createRequest(type, data, options = {}) {
     const user = await AuthService.getCurrentUser();
     if (!user || !user.id) {
@@ -35,7 +56,14 @@ const ApprovalService = {
     if (request.status !== 'PENDING') throw new Error('Request already processed');
 
     const data = typeof request.data === 'string' ? JSON.parse(request.data) : request.data;
+    assertCanDecide(await AuthService.getCurrentUser(), request);
     let result;
+    let executed = false;
+
+    // Take the request before doing the work: a double click or a second admin finds it already
+    // processed. If the work fails, the request goes back to PENDING below.
+    const claimed = await ApprovalsRepo.changeStatusFrom(id, 'PENDING', 'APPROVED');
+    if (!claimed) throw new Error('Request already processed');
 
     // We need to avoid circular dependencies, so we require services inside the method
     const InventoryService = require('./inventory-service');
@@ -117,6 +145,7 @@ const ApprovalService = {
         default:
           throw new Error('Unknown approval type: ' + request.type);
       }
+      executed = true;
 
       const actingUser = await AuthService.getCurrentUser();
       const approvedBy = actingUser?.id || null;
@@ -165,6 +194,13 @@ const ApprovalService = {
       return { success: true, result };
     } catch (err) {
       console.error('[Approval Error]', err);
+      // The challan/item/etc. exists and only saving the approver's details failed: keep it APPROVED
+      if (executed) return { success: true, result, warning: err.message };
+      try {
+        await ApprovalsRepo.changeStatusFrom(id, 'APPROVED', 'PENDING');
+      } catch (revertErr) {
+        console.error('[Approval Error] Could not reopen request', id, revertErr.message);
+      }
       throw err;
     }
   },
@@ -176,19 +212,19 @@ const ApprovalService = {
 
     const data = typeof request.data === 'string' ? JSON.parse(request.data) : request.data;
     const user = await AuthService.getCurrentUser();
+    assertCanDecide(user, request);
 
-    if (request.type === 'CREATE_PI' || request.type === 'UPDATE_PI' || request.type === 'UPDATE_ITEM') {
-      const role = user?.roleName || user?.role_name || '';
-      if (role !== 'Admin' && role !== 'Super Admin') {
-        throw new Error('Only Admin or Super Admin can reject this request.');
-      }
-    }
+    // Only one person can decide a request
+    const claimed = await ApprovalsRepo.changeStatusFrom(id, 'PENDING', 'REJECTED');
+    if (!claimed) throw new Error('Request already processed');
 
     // Store rejected challans in challan history with CANCELLED status
     if (request.type === 'CREATE_CHALLAN') {
       const ChallansRepo = require('../database/repositories/challans');
       const SettingsRepo = require('../database/repositories/settings');
-      const prefix = await SettingsRepo.get('challan_prefix') || 'KA';
+      const basePrefix = await SettingsRepo.get('challan_prefix') || 'KA';
+      const isSub = Boolean(data.isSubcontract || data.is_subcontract);
+      const prefix = isSub ? `SC-${basePrefix}` : basePrefix;
       const challanNumber = (await ChallansRepo.getNextNumber(prefix)) + '-REJ';
       try {
         const challanId = await ChallansRepo.create({
@@ -199,6 +235,7 @@ const ApprovalService = {
           truckNumber: data.truckNumber || data.truck_number || data.trackNumber || data.track_number || null,
           notes: `[REJECTED] ${notes || 'No reason provided'}`,
           challanDate: new Date().toISOString(),
+          isSubcontract: isSub,
           createdBy: request.requested_by,
           items: data.items || [],
         });
@@ -213,7 +250,8 @@ const ApprovalService = {
     if (request.type === 'CREATE_GATE_PASS') {
       const GatePassRepo = require('../database/repositories/gate-passes');
       try {
-        const gpNumber = (await GatePassRepo.getNextNumber()) + '-REJ';
+        const isSub = Boolean(data.isSubcontract || data.is_subcontract);
+        const gpNumber = (await GatePassRepo.getNextNumber(isSub ? 'SC-GP' : 'GP')) + '-REJ';
         await GatePassRepo.create({
           gatePassNumber: gpNumber,
           challanIds: data.challanIds || [],

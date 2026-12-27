@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('kadal', {
     getCurrentUser: () => ipcRenderer.invoke('auth:getCurrentUser'),
     register: (username, password, fullName) => ipcRenderer.invoke('auth:register', username, password, fullName),
     syncSession: (user) => ipcRenderer.invoke('auth:syncSession', user),
+    protectPassword: (password) => ipcRenderer.invoke('auth:protectPassword', password),
+    revealPassword: (protectedText) => ipcRenderer.invoke('auth:revealPassword', protectedText),
   },
 
   // Users
@@ -110,7 +112,7 @@ contextBridge.exposeInMainWorld('kadal', {
     stockReport: (filters) => ipcRenderer.invoke('reports:stockReport', filters),
     movementReport: (filters) => ipcRenderer.invoke('reports:movementReport', filters),
     monthlyStockMovementReport: (filters) => ipcRenderer.invoke('reports:monthlyStockMovementReport', filters),
-    lowStockReport: () => ipcRenderer.invoke('reports:lowStockReport'),
+    lowStockReport: (filters) => ipcRenderer.invoke('reports:lowStockReport', filters),
     challanHistory: (filters) => ipcRenderer.invoke('reports:challanHistory', filters),
     detailedChallanHistory: (filters) => ipcRenderer.invoke('reports:detailedChallanHistory', filters),
 
@@ -238,6 +240,14 @@ contextBridge.exposeInMainWorld('kadal', {
       ipcRenderer.on('update:error', subscription);
       return () => ipcRenderer.removeListener('update:error', subscription);
     }
+  },
+  cloud: {
+    // Another PC changed something in the shared database
+    onDataChanged: (callback) => {
+      const subscription = (_event, change) => callback(change);
+      ipcRenderer.on('cloud:data-changed', subscription);
+      return () => ipcRenderer.removeListener('cloud:data-changed', subscription);
+    },
   },
   system: {
     clearData: () => ipcRenderer.invoke('system:clearData'),

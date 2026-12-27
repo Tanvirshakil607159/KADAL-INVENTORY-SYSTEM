@@ -52,7 +52,7 @@ export default function ItemTiersModal({ data, onSaved }) {
         setEditingId(null);
         if (onSaved) onSaved(); // refresh parent
       } else {
-        addToast('error', 'Failed to update stock info');
+        addToast('error', res?.error || 'Failed to update stock info');
       }
     } catch (e) {
       addToast('error', e.message);

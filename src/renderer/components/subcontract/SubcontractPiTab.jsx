@@ -14,6 +14,7 @@ import {
 import {
   Plus, Trash2, Eye, Download, Edit3, RefreshCw, Search, FileText, ArrowRight, Layers
 } from 'lucide-react';
+import { todayLocal } from '../../utils/localDate';
 
 export default function SubcontractPiTab({ onDataChanged, onJumpToStage }) {
   const { addToast, showConfirm, user } = useStore();
@@ -40,7 +41,7 @@ export default function SubcontractPiTab({ onDataChanged, onJumpToStage }) {
     'UNITED COMMERCIAL BANK PLC.\nTONGI BRANCH\n18, S.K. MANNAN TOWER, CHERAG ALI\nGAZIPUR-1712, BANGLADESH\nSWIFT CODE: UCBLBDDHTNG'
   );
   const [piNumber, setPiNumber] = useState('');
-  const [piDate, setPiDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [piDate, setPiDate] = useState(() => todayLocal());
   const [purchaseNumber, setPurchaseNumber] = useState('');
   const [buyer, setBuyer] = useState('');
   const [currency, setCurrency] = useState('USD');

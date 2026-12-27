@@ -32,6 +32,19 @@ const HEADER_MAP = {
   notes: ['notes', 'note', 'remark', 'remarks', 'comment', 'comments'],
 };
 
+// Text of a spreadsheet cell: plain value, formatted (rich) text, link or formula result
+function cellText(val) {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  if (typeof val === 'object') {
+    if (Array.isArray(val.richText)) return val.richText.map(r => r.text).join('').trim();
+    if (val.result !== undefined && val.result !== null) return cellText(val.result);
+    if (val.text !== undefined) return cellText(val.text);
+    return '';
+  }
+  return String(val).trim();
+}
+
 function matchHeader(header) {
   const h = (header || '').toString().toLowerCase().trim();
   for (const [field, aliases] of Object.entries(HEADER_MAP)) {
@@ -54,7 +67,7 @@ const ImportService = {
   async selectExcelFile() {
     const result = await dialog.showOpenDialog({
       title: 'Select Excel File',
-      filters: [{ name: 'Excel Files', extensions: ['xlsx', 'xls', 'csv'] }],
+      filters: [{ name: 'Excel Files', extensions: ['xlsx', 'csv'] }],
       properties: ['openFile'],
     });
     if (result.canceled || !result.filePaths.length) return null;
@@ -63,7 +76,11 @@ const ImportService = {
 
   async parseExcelFile(filePath) {
     const workbook = new ExcelJS.Workbook();
-    if (filePath.endsWith('.csv')) {
+    const extension = String(filePath).toLowerCase().split('.').pop();
+    if (extension === 'xls') {
+      throw new Error('Old Excel files (.xls) cannot be read. Open the file in Excel, save it as .xlsx and import that.');
+    }
+    if (extension === 'csv') {
       await workbook.csv.readFile(filePath);
     } else {
       await workbook.xlsx.readFile(filePath);
@@ -101,7 +118,7 @@ const ImportService = {
     const columnMap = {};
 
     headerRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-      const rawHeader = (cell.value || '').toString().trim();
+      const rawHeader = cellText(cell.value);
       const mapped = matchHeader(rawHeader);
       headers.push({ col: colNumber, raw: rawHeader, mapped });
       if (mapped) columnMap[mapped] = colNumber;
@@ -119,11 +136,7 @@ const ImportService = {
       const getValue = (field) => {
         const col = columnMap[field];
         if (!col) return '';
-        const val = row.getCell(col).value;
-        if (val === null || val === undefined) return '';
-        if (typeof val === 'object' && val.richText) return val.richText.map(r => r.text).join('');
-        if (typeof val === 'object' && val.result !== undefined) return String(val.result);
-        return String(val).trim();
+        return cellText(row.getCell(col).value);
       };
 
       const name = getValue('name');
@@ -159,6 +172,7 @@ const ImportService = {
           orderQuantity: parseSheetNumber(getValue('orderQuantity')),
           unitPrice: parseSheetNumber(getValue('unitPrice')),
           currency: getValue('currency').toUpperCase() || '',
+          conversionRate: parseSheetNumber(getValue('conversionRate')) || null,
           openingStock,
           minStockLevel: parseSheetNumber(getValue('minStockLevel')),
           notes: getValue('notes'),
@@ -415,6 +429,7 @@ const ImportService = {
       { header: 'Order Quantity', key: 'orderQuantity', width: 15 },
       { header: 'Unit Price', key: 'unitPrice', width: 15 },
       { header: 'Currency', key: 'currency', width: 10 },
+      { header: 'Conversion Rate', key: 'conversionRate', width: 16 },
       { header: 'Opening Stock', key: 'openingStock', width: 15 },
       { header: 'Min Stock Level', key: 'minStockLevel', width: 15 },
       { header: 'Notes', key: 'notes', width: 30 }
@@ -434,6 +449,7 @@ const ImportService = {
       orderQuantity: 1000,
       unitPrice: 5.50,
       currency: 'USD',
+      conversionRate: 120,
       openingStock: 500,
       minStockLevel: 100,
       notes: 'Prime quality yarn'
@@ -469,6 +485,7 @@ const ImportService = {
       { header: 'Order Quantity', key: 'orderQuantity', width: 15 },
       { header: 'Unit Price', key: 'unitPrice', width: 15 },
       { header: 'Currency', key: 'currency', width: 10 },
+      { header: 'Conversion Rate', key: 'conversionRate', width: 16 },
       { header: 'Opening Stock', key: 'openingStock', width: 15 },
       { header: 'Min Stock Level', key: 'minStockLevel', width: 15 },
       { header: 'Notes', key: 'notes', width: 30 }
@@ -568,6 +585,7 @@ const ImportService = {
       ['Order Quantity', 'Total ordered quantity'],
       ['Unit Price', 'Price per unit'],
       ['Currency', 'BDT or USD. Default: BDT'],
+      ['Conversion Rate', 'BDT for 1 USD. Fill in when the currency is USD'],
       ['Opening Stock', 'Initial stock quantity on hand. Default: 0'],
       ['Min Stock Level', 'Minimum stock alert level. Default: 0'],
       ['Notes', 'Any additional notes or remarks'],
@@ -586,7 +604,7 @@ const ImportService = {
       } else if (idx === 2) {
         r.font = { bold: true };
         r.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8F5E9' } };
-      } else if (idx >= 19) {
+      } else if (idx >= 20) {
         r.font = { bold: true, color: { argb: 'FFD32F2F' } };
       }
     });

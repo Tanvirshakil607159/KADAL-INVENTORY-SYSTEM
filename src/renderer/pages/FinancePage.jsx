@@ -25,6 +25,7 @@ import {
   computePiFulfillment,
   fetchCandidateChallanItemsForPisCloud,
 } from '../../shared/multi-pi-reconciliation.mjs';
+import { todayLocal } from '../utils/localDate';
 
 export default function FinancePage() {
   const { addToast, user, showConfirm, currentPage, activeTabId } = useStore();
@@ -93,7 +94,7 @@ export default function FinancePage() {
   const [piNumber, setPiNumber] = useState('');
   const [isPiNumberCustom, setIsPiNumberCustom] = useState(false);
   const [purchaseNumber, setPurchaseNumber] = useState('');
-  const [piDate, setPiDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [piDate, setPiDate] = useState(() => todayLocal());
   const [currency, setCurrency] = useState('USD');
   const [currencySymbol, setCurrencySymbol] = useState('$');
   const [netWeight, setNetWeight] = useState('250 KGS');
@@ -112,7 +113,7 @@ export default function FinancePage() {
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [transferPiTarget, setTransferPiTarget] = useState(null);
   const [customBillNumber, setCustomBillNumber] = useState('');
-  const [customBillDate, setCustomBillDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [customBillDate, setCustomBillDate] = useState(() => todayLocal());
   const [generatingBillNo, setGeneratingBillNo] = useState(false);
 
   const [editPiModal, setEditPiModal] = useState(null);
@@ -627,7 +628,7 @@ export default function FinancePage() {
       return;
     }
     setTransferPiTarget(pi);
-    setCustomBillDate(new Date().toISOString().split('T')[0]);
+    setCustomBillDate(todayLocal());
     setTransferModalOpen(true);
     setGeneratingBillNo(true);
     try {

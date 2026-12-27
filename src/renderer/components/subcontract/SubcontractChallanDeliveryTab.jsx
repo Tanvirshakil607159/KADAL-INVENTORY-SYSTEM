@@ -5,6 +5,7 @@ import {
   ClipboardList, Plus, Trash2, Printer, FileText, FileSpreadsheet,
   RefreshCw, Layers, PackageCheck, CheckCircle, XCircle, Eye, Truck, Search
 } from 'lucide-react';
+import { todayLocal } from '../../utils/localDate';
 
 export default function SubcontractChallanDeliveryTab({ mode = 'challan', onDataChanged, onJumpToStage }) {
   const { addToast, showConfirm, user } = useStore();
@@ -41,7 +42,7 @@ export default function SubcontractChallanDeliveryTab({ mode = 'challan', onData
   const [receivingChallan, setReceivingChallan] = useState(null);
   const [receivingRows, setReceivingRows] = useState([]);
   const [receivedByName, setReceivedByName] = useState('');
-  const [receivedDate, setReceivedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [receivedDate, setReceivedDate] = useState(() => todayLocal());
   const [receivedNotes, setReceivedNotes] = useState('');
   const [submittingReceipt, setSubmittingReceipt] = useState(false);
   const [viewingSlip, setViewingSlip] = useState(null);
@@ -299,7 +300,7 @@ export default function SubcontractChallanDeliveryTab({ mode = 'challan', onData
       const full = res?.success ? res.data : ch;
       setReceivingChallan(full);
       setReceivedByName(user?.fullName || user?.username || full.receiver_name || 'Recipient Officer');
-      setReceivedDate(new Date().toISOString().split('T')[0]);
+      setReceivedDate(todayLocal());
       setReceivedNotes('');
       setReceivingRows((full.items || []).map(it => {
         const shipped = Number(it.quantity || 0);

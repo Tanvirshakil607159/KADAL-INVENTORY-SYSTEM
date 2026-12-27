@@ -22,7 +22,9 @@ function dayEndSql(day) { return isoToSql(dayEndIso(day)); }
 // In-memory filtering of rows that were fetched from Supabase
 function inLocalRange(value, dateFrom, dateTo) {
   if (!value) return !dateFrom && !dateTo;
-  const t = new Date(value).getTime();
+  // SQLite's CURRENT_TIMESTAMP is UTC without a time zone mark
+  const isSqlUtc = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(value));
+  const t = new Date(isSqlUtc ? `${value.replace(' ', 'T')}Z` : value).getTime();
   if (isNaN(t)) return false;
   if (dateFrom && t < new Date(dayStartIso(dateFrom)).getTime()) return false;
   if (dateTo && t > new Date(dayEndIso(dateTo)).getTime()) return false;

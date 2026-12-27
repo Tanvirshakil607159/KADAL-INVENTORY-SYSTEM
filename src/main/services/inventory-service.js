@@ -5,25 +5,20 @@ const AuditLogsRepo = require('../database/repositories/audit-logs');
 const FinanceRepo = require('../database/repositories/finance');
 const SettingsRepo = require('../database/repositories/settings');
 const AuthService = require('./auth-service');
-const WarehousesRepo = require('../database/repositories/warehouses');
-const { dbTransaction } = require('../database/connection');
+const StockService = require('./stock-service');
 
 // In-memory mutex per item to serialize stock movements on the same item and eliminate race conditions
 const itemMovementLocks = new Map();
 async function withItemLock(itemId, fn) {
   const parsedId = Number(itemId);
-  const prevPromise = itemMovementLocks.get(parsedId) || Promise.resolve();
-  let release;
-  const lockPromise = new Promise(resolve => { release = resolve; });
-  itemMovementLocks.set(parsedId, prevPromise.then(() => lockPromise).catch(() => lockPromise));
+  const previous = itemMovementLocks.get(parsedId) || Promise.resolve();
+  const run = previous.then(fn);
+  const settled = run.catch(() => {});
+  itemMovementLocks.set(parsedId, settled);
   try {
-    await prevPromise;
-    return await fn();
+    return await run;
   } finally {
-    release();
-    if (itemMovementLocks.get(parsedId) === lockPromise) {
-      itemMovementLocks.delete(parsedId);
-    }
+    if (itemMovementLocks.get(parsedId) === settled) itemMovementLocks.delete(parsedId);
   }
 }
 
@@ -52,14 +47,40 @@ async function assertValidItemOrderStylePurchase(data) {
 const InventoryService = {
   async getAll(filters) { return await ItemsRepo.getAll(filters); },
   async getById(id) { return await ItemsRepo.getById(id); },
-  async search(query) { return await ItemsRepo.search(query); },
+  async search(query, filters) { return await ItemsRepo.search(query, filters); },
   async updateTier(tierId, data) {
     const user = AuthService.getCurrentUser();
     const role = user?.roleName || user?.role_name || '';
     if (role !== 'Admin' && role !== 'Super Admin') {
       throw new Error('Only Admin or Super Admin can directly edit stock-in price tiers.');
     }
-    return await ItemPriceTiersRepo.updateTier(tierId, data);
+    const quantity = Number(data?.quantity);
+    const unitPrice = Number(data?.unit_price);
+    if (!Number.isFinite(quantity) || quantity < 0) throw new Error('Quantity must be 0 or more');
+    if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new Error('Unit price must be 0 or more');
+
+    const tier = await ItemPriceTiersRepo.getById(tierId);
+    if (!tier) throw new Error('This price tier no longer exists. Please close and open the window again.');
+    return await withItemLock(tier.item_id, async () => {
+      await ItemPriceTiersRepo.updateTier(tierId, { ...data, quantity, unit_price: unitPrice });
+      const difference = quantity - Number(tier.quantity || 0);
+      if (difference !== 0) {
+        const { stockBefore, stockAfter } = await ItemsRepo.changeStock(tier.item_id, difference, { clampToZero: true });
+        await StockService.syncFollowers(tier.item_id, { delta: stockAfter - stockBefore });
+        await StockTransactionsRepo.create({
+          itemId: tier.item_id, type: difference > 0 ? 'IN' : 'OUT', quantity: Math.abs(stockAfter - stockBefore),
+          stockBefore, stockAfter, unitPrice, currency: data.currency, conversionRate: data.conversion_rate,
+          reference: 'Price tier edited',
+          notes: `Tier quantity changed from ${tier.quantity} to ${quantity}`, createdBy: user?.id,
+        });
+      }
+      await AuditLogsRepo.create({
+        userId: user?.id, action: 'UPDATE', entityType: 'item_price_tier', entityId: tier.item_id,
+        oldValue: { tierId, quantity: tier.quantity, unitPrice: tier.unit_price, currency: tier.currency },
+        newValue: { tierId, quantity, unitPrice, currency: data.currency },
+      });
+      return true;
+    });
   },
 
   async create(data) {
@@ -171,12 +192,7 @@ const InventoryService = {
         // but it's a critical missing track.
       }
       
-      try {
-        const whId = SettingsRepo.get('default_warehouse_id') || 1;
-        await WarehousesRepo.setStock(whId, id, Number(data.openingStock));
-      } catch (err) {
-        console.error(`[InventoryService] Failed to set warehouse stock for item ${id}:`, err.message);
-      }
+      await StockService.syncFollowers(id, { delta: Number(data.openingStock) });
     }
     AuditLogsRepo.create({ userId: AuthService.getCurrentUser()?.id, action: 'CREATE', entityType: 'item', entityId: id, newValue: data });
     return { success: true, id };
@@ -258,7 +274,11 @@ const InventoryService = {
     return await withItemLock(itemId, async () => {
       const user = AuthService.getCurrentUser();
       const numQty = Number(quantity);
-      if (!numQty || numQty <= 0) throw new Error('Quantity must be greater than 0');
+      const isAdjustment = type === 'ADJUSTMENT';
+      if (!['IN', 'OUT', 'ADJUSTMENT'].includes(type)) throw new Error('Invalid transaction type');
+      if (quantity === '' || quantity === null || !Number.isFinite(numQty) || numQty < 0 || (numQty === 0 && !isAdjustment)) {
+        throw new Error(isAdjustment ? 'Adjusted stock must be 0 or more' : 'Quantity must be greater than 0');
+      }
 
       // 1. Duplicate prevention BEFORE mutating any stock or tiers
       if (requestId) {
@@ -290,59 +310,22 @@ const InventoryService = {
       const item = await ItemsRepo.getById(itemId);
       if (!item) throw new Error('Item not found');
 
-      const stockBefore = Number(item.current_stock) || 0;
-      let stockAfter;
       const restockPrice = unitPrice !== undefined && unitPrice !== null && unitPrice !== '' ? Number(unitPrice) : Number(item.unit_price || 0);
       const curr = currency || item.currency || 'BDT';
       const convRate = conversionRate !== undefined ? conversionRate : item.conversion_rate;
 
-      if (type === 'IN') { 
-        stockAfter = stockBefore + numQty; 
-        await ItemPriceTiersRepo.addStockTier(itemId, numQty, restockPrice, curr, convRate);
-      }
-      else if (type === 'OUT') {
-        stockAfter = stockBefore - numQty;
-        if (stockAfter < 0) {
-          throw new Error(`Insufficient stock. Available: ${stockBefore}, Requested: ${numQty}`);
-        }
-        await ItemPriceTiersRepo.deductStockFIFO(itemId, numQty);
-      } else if (type === 'ADJUSTMENT') { 
-        stockAfter = numQty; 
-        await ItemPriceTiersRepo.adjustStock(itemId, numQty, item.unit_price, item.currency);
-      }
-      else throw new Error('Invalid transaction type');
-
-      await ItemsRepo.updateStock(itemId, stockAfter);
-      // 2. Keep FIFO price tiers in line with stock. Stock is the source of truth: older
-      // returns/production may have left tiers short, and they must not erase real stock.
-      try {
-        await ItemPriceTiersRepo.syncItemToStock(itemId);
-      } catch (tierSyncErr) {
-        console.warn('[InventoryService] Warning syncing price tiers:', tierSyncErr.message);
-      }
+      // 2. Change the stock; price tiers and warehouse stock follow it
+      const delta = type === 'IN' ? numQty : type === 'OUT' ? -numQty : numQty - (Number(item.current_stock) || 0);
+      const { stockBefore, stockAfter } = await StockService.move(itemId, delta, {
+        warehouseId,
+        price: type === 'IN' ? { unitPrice: restockPrice, currency: curr, conversionRate: convRate } : null,
+      });
       if (type === 'IN' && curr === 'USD' && convRate !== null && convRate !== undefined) {
         try {
           await ItemsRepo.updateConversionRate(itemId, convRate);
         } catch (e) {
           console.warn('[InventoryService] Failed to update item conversion rate:', e.message);
         }
-      }
-      
-      // Sync with warehouse
-      const whId = warehouseId || SettingsRepo.get('default_warehouse_id') || 1;
-      let whDelta = 0;
-      if (type === 'IN') whDelta = numQty;
-      else if (type === 'OUT') whDelta = -numQty;
-      else if (type === 'ADJUSTMENT') {
-         const whStocks = await WarehousesRepo.getStockByItem(itemId);
-         const currentWhStock = whStocks.find(w => w.warehouse_id === Number(whId))?.quantity || 0;
-         whDelta = numQty - currentWhStock;
-      }
-      
-      try {
-        await WarehousesRepo.adjustStock(whId, itemId, whDelta);
-      } catch (e) {
-        console.error('[InventoryService] Failed to sync warehouse stock:', e);
       }
       
       const txnId = await StockTransactionsRepo.create({

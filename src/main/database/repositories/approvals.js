@@ -449,6 +449,19 @@ const ApprovalsRepo = {
     `).run(type, JSON.stringify(data), requestedBy).lastInsertRowid;
   },
 
+  /** Change the status only if it is still `fromStatus`. Returns false when someone else was first. */
+  async changeStatusFrom(id, fromStatus, toStatus) {
+    if (isCloudEnabled()) {
+      const { data, error } = await getSupabase().from('approvals')
+        .update({ status: toStatus, updated_at: new Date().toISOString() })
+        .eq('id', id).eq('status', fromStatus).select('id');
+      if (error) throw error;
+      return (data || []).length > 0;
+    }
+    return dbPrepare('UPDATE approvals SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?')
+      .run(toStatus, id, fromStatus).changes > 0;
+  },
+
   async updateStatus(id, status, notes = null, entityId = null, entityNumber = null, actorInfo = {}) {
     const { approvedBy = null, approvedByName = null, approvedByRole = null, decidedAt = new Date().toISOString(), currentData = undefined } = actorInfo || {};
     let updatedDataStr = undefined;

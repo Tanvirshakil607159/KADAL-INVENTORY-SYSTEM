@@ -4,8 +4,10 @@ import useStore from '../store/useStore';
 import { Lock, User, LogIn, ShieldCheck, Eye, EyeOff, Database, ArrowLeft } from 'lucide-react';
 import logo from '../assets/logo.png';
 
+const DEFAULT_PASSWORDS = { superadmin: 'superadmin', admin: 'admin123' };
+
 export default function LoginPage() {
-  const { setUser, addToast, setShowLanding } = useStore();
+  const { setUser, addToast, setShowLanding, showConfirm } = useStore();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -14,23 +16,36 @@ export default function LoginPage() {
   const [isRegister, setIsRegister] = useState(false);
   const [regForm, setRegForm] = useState({ username: '', fullName: '', password: '', confirm: '' });
 
+  // The password is remembered for normal users only, and only encrypted by the desktop app.
+  // In a browser just the username is kept; the browser's own password manager can do the rest.
+  const rememberLogin = async (name, pass, role) => {
+    const entry = { u: name, role };
+    if (role !== 'Admin' && role !== 'Super Admin' && window.kadal.auth.protectPassword) {
+      const res = await window.kadal.auth.protectPassword(pass);
+      if (res?.success && res.data) entry.e = res.data;
+    }
+    localStorage.setItem('remembered_login', JSON.stringify(entry));
+  };
+
   // Autofill logic for Remember Me
   useEffect(() => {
-    const savedData = localStorage.getItem('remembered_login');
-    if (savedData) {
-      try {
-        const { u, p, role } = JSON.parse(savedData);
-        // Only autofill for normal users, NOT Admin or Super Admin
-        if (role !== 'Admin' && role !== 'Super Admin') {
-          setUsername(u);
-          setPassword(p);
-          setRememberMe(true);
-        } else {
-          // Just set the username for admins to be helpful, but not the password
-          setUsername(u);
-        }
-      } catch (e) {}
-    }
+    const fill = async () => {
+      let saved;
+      try { saved = JSON.parse(localStorage.getItem('remembered_login')); } catch (e) {}
+      if (!saved?.u) return;
+      setUsername(saved.u);
+      if (saved.role === 'Admin' || saved.role === 'Super Admin') return;
+      setRememberMe(true);
+      if (saved.p) {
+        // Saved as plain text by an older version: use it once more, then store it encrypted
+        setPassword(saved.p);
+        await rememberLogin(saved.u, saved.p, saved.role);
+      } else if (saved.e && window.kadal.auth.revealPassword) {
+        const res = await window.kadal.auth.revealPassword(saved.e);
+        if (res?.success && res.data) setPassword(res.data);
+      }
+    };
+    fill().catch(() => {});
   }, []);
 
   const handleLogin = async (e) => {
@@ -48,18 +63,22 @@ export default function LoginPage() {
         setUser(user);
         
         if (rememberMe) {
-          // Save credentials ONLY if NOT admin/superadmin
-          if (user.roleName !== 'Admin' && user.roleName !== 'Super Admin') {
-            localStorage.setItem('remembered_login', JSON.stringify({ u: username, p: password, role: user.roleName }));
-          } else {
-            // For admins, just save the username if they really want to be "remembered" but we won't autofill password
-            localStorage.setItem('remembered_login', JSON.stringify({ u: username, role: user.roleName }));
-          }
+          await rememberLogin(username, password, user.roleName).catch(() => {});
         } else {
           localStorage.removeItem('remembered_login');
         }
 
         addToast('success', `Welcome back, ${user.fullName}!`);
+        // The passwords every new database starts with
+        if (DEFAULT_PASSWORDS[username.trim().toLowerCase()] === password) {
+          showConfirm({
+            title: 'Change this password',
+            message: 'This account still uses the password that every new KADAL database starts with. Anyone who knows it can log in as an administrator.\n\nPlease set a new password in Settings > Users.',
+            type: 'warning',
+            confirmText: 'OK',
+            hideCancel: true,
+          });
+        }
       } else {
         addToast('error', res.error || 'Invalid credentials');
       }

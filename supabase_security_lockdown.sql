@@ -45,7 +45,7 @@ returns table (user_id integer, role_name text, permissions text)
 language plpgsql security definer set search_path = public, extensions as $$
 begin
   return query
-    select u.id, r.name::text, coalesce(u.custom_permissions::text, r.permissions::text)
+    select u.id::integer, r.name::text, coalesce(u.custom_permissions::text, r.permissions::text)
     from public.kadal_sessions s
     join public.users u on u.id = s.user_id
     left join public.roles r on r.id = u.role_id
@@ -123,6 +123,21 @@ begin
   raise exception 'You do not have permission to manage users' using errcode = '42501';
 end $$;
 
+-- Only a Super Admin may create, change or remove a Super Admin account
+create or replace function public.kadal_guard_super_admin(p_token uuid, p_target integer, p_role_id integer)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+  me record;
+begin
+  select * into me from public.kadal_session_user(p_token);
+  if me.role_name = 'Super Admin' then return; end if;
+  if exists (select 1 from public.users u join public.roles r on r.id = u.role_id
+              where u.id = p_target and r.name = 'Super Admin')
+     or exists (select 1 from public.roles where id = p_role_id and name = 'Super Admin') then
+    raise exception 'Only a Super Admin can manage Super Admin accounts.' using errcode = '42501';
+  end if;
+end $$;
+
 create or replace function public.kadal_save_user(
   p_token uuid, p_id integer, p_username text, p_password text, p_full_name text,
   p_role_id integer, p_custom_permissions text, p_is_active boolean)
@@ -132,6 +147,7 @@ declare
   target_name text;
 begin
   perform public.kadal_require_user_admin(p_token);
+  perform public.kadal_guard_super_admin(p_token, p_id, p_role_id);
   if p_id is null then
     if coalesce(p_username, '') = '' or coalesce(p_password, '') = '' then
       raise exception 'Username and password are required';
@@ -174,6 +190,7 @@ declare
   me integer;
 begin
   me := public.kadal_require_user_admin(p_token);
+  perform public.kadal_guard_super_admin(p_token, p_id, null);
   if me = p_id then raise exception 'You cannot delete your own account'; end if;
   if exists (select 1 from public.users where id = p_id and lower(username) in ('admin', 'superadmin')) then
     raise exception 'This user cannot be deleted to prevent system lockout.';
@@ -210,6 +227,7 @@ revoke all on function public.kadal_check_password(text, text) from public, anon
 revoke all on function public.kadal_hash_password(text) from public, anon, authenticated;
 revoke all on function public.kadal_session_user(uuid) from public, anon, authenticated;
 revoke all on function public.kadal_require_user_admin(uuid) from public, anon, authenticated;
+revoke all on function public.kadal_guard_super_admin(uuid, integer, integer) from public, anon, authenticated;
 grant execute on function public.kadal_login(text, text) to anon, authenticated;
 grant execute on function public.kadal_logout(uuid) to anon, authenticated;
 grant execute on function public.kadal_change_password(uuid, text, text) to anon, authenticated;

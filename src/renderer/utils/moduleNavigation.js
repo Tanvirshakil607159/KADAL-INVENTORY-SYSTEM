@@ -41,6 +41,19 @@ export function getModuleMeta(moduleId) {
   return META_BY_ID[moduleId] || EXTRA_META[moduleId] || META_BY_ID.dashboard;
 }
 
+/** Super Admin, the recipient roles, and users who were given the Challan Receipt right. */
+export function canUseChallanReceipt(user) {
+  const role = user?.roleName || user?.role_name || '';
+  if (role === 'Super Admin') return true;
+  let perms = user?.permissions || {};
+  if (typeof perms === 'string') {
+    try { perms = JSON.parse(perms) || {}; } catch (e) { perms = {}; }
+  }
+  const value = perms.challan_receipt !== undefined ? perms.challan_receipt : perms['challan-receipt'];
+  if (value !== undefined) return value === 'rw' || value === 'r' || value === true;
+  return ['Challan Receipt User', 'Recipient', 'Recipient Portal'].includes(role);
+}
+
 export function getVisibleNavItems(user, settings = {}) {
   let permsObj = {};
   try {
@@ -61,13 +74,7 @@ export function getVisibleNavItems(user, settings = {}) {
       Object.prototype.hasOwnProperty.call(permsObj, permKey)
     );
 
-    // Restrict Challan Receipt to Super Admin and Recipient / Challan Receipt User only
-    if (item.id === 'challan-receipt') {
-      const userRole = user?.roleName || user?.role_name || '';
-      const isSuperAdmin = userRole === 'Super Admin';
-      const isRecipientRole = ['Challan Receipt User', 'Recipient', 'Recipient Portal'].includes(userRole);
-      if (!isSuperAdmin && !isRecipientRole) return false;
-    }
+    if (item.id === 'challan-receipt') return canUseChallanReceipt(user);
 
     if (hasExplicitPerm) {
       const val = permsObj[item.id] !== undefined ? permsObj[item.id] : permsObj[permKey];

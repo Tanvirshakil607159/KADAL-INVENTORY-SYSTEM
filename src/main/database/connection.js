@@ -129,41 +129,6 @@ async function initDatabase() {
   // Ensure critical roles and users exist in the active DB (local or cloud)
   await seedCoreData();
 
-  // ----- TEMPORARY PATCH -----
-  try {
-    const targetName = 'K.A. DESIGN WEAR LTD.';
-    if (isCloudEnabled()) {
-      const { data: challans } = await supabase.from('challans').select('id, receiver_name').ilike('receiver_name', 'K.%A.%Design%Wear%Ltd%');
-      for (const challan of (challans || [])) {
-        if (challan.receiver_name !== targetName) {
-          await supabase.from('challans').update({ receiver_name: targetName }).eq('id', challan.id);
-        }
-      }
-      const { data: cloudRecs } = await supabase.from('recipients').select('id, name').ilike('name', 'K.%A.%Design%Wear%Ltd%');
-      for (const rec of (cloudRecs || [])) {
-        if (rec.name !== targetName) {
-          await supabase.from('recipients').update({ name: targetName }).eq('id', rec.id);
-        }
-      }
-    }
-    const records = dbPrepare("SELECT id, receiver_name FROM challans WHERE receiver_name LIKE 'K.%A.%Design%Wear%Ltd%'").all();
-    for (const record of records) {
-      if (record.receiver_name !== targetName) {
-        dbPrepare("UPDATE challans SET receiver_name = ? WHERE id = ?").run(targetName, record.id);
-      }
-    }
-    const recipientsToFix = dbPrepare("SELECT id, name FROM recipients WHERE name LIKE 'K.%A.%Design%Wear%Ltd%'").all();
-    for (const rec of recipientsToFix) {
-      if (rec.name !== targetName) {
-        dbPrepare("UPDATE recipients SET name = ? WHERE id = ?").run(targetName, rec.id);
-      }
-    }
-    console.log('[PATCH] Unified K.A. DESIGN WEAR LTD. receiver names.');
-  } catch (err) {
-    console.error('[PATCH ERROR]', err);
-  }
-  // ----- END PATCH -----
-
   return db;
 }
 
@@ -288,13 +253,26 @@ function isCloudEnabled() {
   return !!supabase;
 }
 
+// Write to a temporary file first, then swap it in: a power cut while saving can no longer leave
+// a half-written database behind.
+function writeFileSafely(filePath, buffer) {
+  const tmpPath = `${filePath}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, buffer);
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    // Another program (antivirus, backup tool) may hold the file for a moment
+    fs.writeFileSync(filePath, buffer);
+    try { fs.unlinkSync(tmpPath); } catch (e) {}
+  }
+}
+
 function saveDatabase() {
   if (db && !skipSave && transactionDepth === 0) {
     const data = db.export();
     // export() closes and reopens the connection, which resets PRAGMAs to their defaults
     db.run('PRAGMA foreign_keys = ON');
-    const buffer = Buffer.from(data);
-    fs.writeFileSync(getDbPath(), buffer);
+    writeFileSafely(getDbPath(), Buffer.from(data));
   }
 }
 
@@ -307,11 +285,14 @@ function closeDatabase() {
   }
 }
 
+// SQLite cannot store `undefined` (an optional field that was left out)
+const toBindable = (params) => params.map(value => (value === undefined ? null : value));
+
 // Helper functions for local SQL (Settings, etc.)
 function dbPrepare(sql) {
   return {
     run(...params) {
-      db.run(sql, params);
+      db.run(sql, toBindable(params));
       const result = db.exec('SELECT last_insert_rowid() as id, changes() as changes');
       const lastId = result.length > 0 ? result[0].values[0][0] : 0;
       const changes = result.length > 0 ? result[0].values[0][1] : 0;
@@ -320,7 +301,7 @@ function dbPrepare(sql) {
     },
     get(...params) {
       const stmt = db.prepare(sql);
-      stmt.bind(params);
+      stmt.bind(toBindable(params));
       if (stmt.step()) {
         const cols = stmt.getColumnNames();
         const vals = stmt.get();
@@ -335,7 +316,7 @@ function dbPrepare(sql) {
     all(...params) {
       const results = [];
       const stmt = db.prepare(sql);
-      stmt.bind(params);
+      stmt.bind(toBindable(params));
       while (stmt.step()) {
         const cols = stmt.getColumnNames();
         const vals = stmt.get();

@@ -1,6 +1,11 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
 const { isSubcontractItem, matchesScope, normalizeItemSubcontract } = require('../../../shared/subcontract-utils');
+const { fetchAllRows, orValue } = require('../../utils/cloud-fetch');
+
+// The unfiltered history shows the newest entries; a chosen item or date range is read completely
+const RECENT_LIMIT = 1000;
+const isBounded = (filters) => Boolean(filters.itemId || filters.dateFrom || filters.dateTo);
 
 const StockTransactionsRepo = {
   async create(data) {
@@ -64,6 +69,16 @@ const StockTransactionsRepo = {
     ).lastInsertRowid;
   },
 
+  async deleteById(id) {
+    if (!id) return;
+    if (isCloudEnabled()) {
+      const { error } = await getSupabase().from('stock_transactions').delete().eq('id', id);
+      if (error) throw error;
+      return;
+    }
+    dbPrepare('DELETE FROM stock_transactions WHERE id = ?').run(id);
+  },
+
   async getAll(filters = {}) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
@@ -84,8 +99,9 @@ const StockTransactionsRepo = {
       if (filters.dateFrom) query = query.gte('created_at', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('created_at', dayEndIso(filters.dateTo));
 
-      const { data, error } = await query.order('created_at', { ascending: false }).limit(1000);
-      if (error) throw error;
+      const data = await fetchAllRows(query.order('created_at', { ascending: false }), {
+        limit: isBounded(filters) ? undefined : RECENT_LIMIT,
+      });
 
       const mapped = data.map(st => ({
         ...st,
@@ -115,7 +131,7 @@ const StockTransactionsRepo = {
     if (filters.dateFrom) { where.push('datetime(st.created_at) >= ?'); params.push(dayStartSql(filters.dateFrom)); }
     if (filters.dateTo) { where.push("datetime(st.created_at) <= ?"); params.push(dayEndSql(filters.dateTo)); }
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-    const rows = dbPrepare(`SELECT st.*, i.name as item_name, i.item_code, i.notes as item_notes, i.unit as item_unit, COALESCE(st.unit_price, i.unit_price) as unit_price, COALESCE(st.currency, i.currency) as currency, COALESCE(st.conversion_rate, i.conversion_rate) as conversion_rate, i.style_name, i.purchase_no, i.order_number, i.size, i.color, i.buyer_name, u.full_name as created_by_name, ch.challan_number FROM stock_transactions st JOIN items i ON st.item_id = i.id LEFT JOIN users u ON st.created_by = u.id LEFT JOIN challans ch ON st.challan_id = ch.id ${w} ORDER BY st.created_at DESC LIMIT 1000`).all(...params);
+    const rows = dbPrepare(`SELECT st.*, i.name as item_name, i.item_code, i.notes as item_notes, i.unit as item_unit, COALESCE(st.unit_price, i.unit_price) as unit_price, COALESCE(st.currency, i.currency) as currency, COALESCE(st.conversion_rate, i.conversion_rate) as conversion_rate, i.style_name, i.purchase_no, i.order_number, i.size, i.color, i.buyer_name, u.full_name as created_by_name, ch.challan_number FROM stock_transactions st JOIN items i ON st.item_id = i.id LEFT JOIN users u ON st.created_by = u.id LEFT JOIN challans ch ON st.challan_id = ch.id ${w} ORDER BY st.created_at DESC, st.id DESC LIMIT ${isBounded(filters) ? -1 : RECENT_LIMIT}`).all(...params);
     if (filters.itemId) return rows;
     return rows.filter(r => matchesScope(isSubcontractItem({ item_code: r.item_code, notes: r.item_notes }), filters));
   },
@@ -124,27 +140,11 @@ const StockTransactionsRepo = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
 
-      async function fetchAll(queryBuilder) {
-        let allData = [];
-        let page = 0;
-        const pageSize = 1000;
-        while (true) {
-          const from = page * pageSize;
-          const to = from + pageSize - 1;
-          const { data, error } = await queryBuilder.range(from, to);
-          if (error) throw error;
-          if (!data || data.length === 0) break;
-          allData = allData.concat(data);
-          if (data.length < pageSize) break;
-          page++;
-        }
-        return allData;
-      }
-
       // Fetch items first
       let itemsQuery = supabase.from('items').select('*').eq('is_active', true).order('name').order('id');
       if (filters.search) {
-        itemsQuery = itemsQuery.or(`name.ilike.%${filters.search}%,item_code.ilike.%${filters.search}%,style_name.ilike.%${filters.search}%,order_number.ilike.%${filters.search}%,purchase_no.ilike.%${filters.search}%`);
+        const s = orValue(`%${filters.search}%`);
+        itemsQuery = itemsQuery.or(['name', 'item_code', 'style_name', 'order_number', 'purchase_no'].map(col => `${col}.ilike.${s}`).join(','));
       }
       if (filters.styleName) itemsQuery = itemsQuery.eq('style_name', filters.styleName);
       if (filters.orderNumber) itemsQuery = itemsQuery.eq('order_number', filters.orderNumber);
@@ -152,7 +152,7 @@ const StockTransactionsRepo = {
       if (filters.buyerName) itemsQuery = itemsQuery.eq('buyer_name', filters.buyerName);
       if (filters.categoryId) itemsQuery = itemsQuery.eq('category_id', filters.categoryId);
 
-      const items = (await fetchAll(itemsQuery))
+      const items = (await fetchAllRows(itemsQuery))
         .map(i => normalizeItemSubcontract(i))
         .filter(i => matchesScope(i.is_subcontract, filters));
 
@@ -162,10 +162,15 @@ const StockTransactionsRepo = {
       if (filters.dateTo) txQuery = txQuery.lte('created_at', dayEndIso(filters.dateTo));
 
       txQuery = txQuery.order('id');
-      const txs = await fetchAll(txQuery);
+      const txsByItem = new Map();
+      for (const t of await fetchAllRows(txQuery)) {
+        const key = Number(t.item_id);
+        if (!txsByItem.has(key)) txsByItem.set(key, []);
+        txsByItem.get(key).push(t);
+      }
 
       return items.map(i => {
-        const itemTxs = (txs || []).filter(t => Number(t.item_id) === Number(i.id));
+        const itemTxs = txsByItem.get(Number(i.id)) || [];
         const total_in = itemTxs.filter(t => t.type === 'IN').reduce((sum, t) => sum + (t.quantity || 0), 0);
         const total_out = itemTxs.filter(t => t.type === 'OUT').reduce((sum, t) => sum + (t.quantity || 0), 0);
         return {
@@ -207,12 +212,11 @@ const StockTransactionsRepo = {
     if (isCloudEnabled()) {
       const start = dayStartIso(date);
       const end = dayEndIso(date);
-      const { data, error } = await getSupabase()
+      const data = await fetchAllRows(getSupabase()
         .from('stock_transactions')
         .select('id, type, quantity, items(item_code, notes)')
         .gte('created_at', start)
-        .lte('created_at', end);
-      if (error) throw error;
+        .lte('created_at', end));
       const scoped = (data || []).filter(t => matchesScope(isSubcontractItem(t.items), filters));
 
       return {

@@ -1,5 +1,5 @@
-# Electron main process (not needed for web)
-src/main/
+# Desktop window bridge (not needed for web).
+# src/main IS needed: the web version runs the same services (scripts/web-core-plugin.mjs).
 src/preload/
 
 # Build outputs & installers

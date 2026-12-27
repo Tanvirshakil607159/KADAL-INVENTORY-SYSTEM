@@ -10,20 +10,12 @@ const {
   stripSubcontractTags,
 } = require('../../../shared/subcontract-utils');
 
-async function fetchAll(queryBuilder, pageSize = 1000) {
-  let allData = [];
-  let page = 0;
-  while (true) {
-    const from = page * pageSize;
-    const to = from + pageSize - 1;
-    const { data, error } = await queryBuilder.range(from, to);
-    if (error) throw error;
-    if (!data || data.length === 0) break;
-    allData = allData.concat(data);
-    if (data.length < pageSize) break;
-    page++;
-  }
-  return allData;
+const { fetchAllRows: fetchAll, orValue, escapeLike } = require('../../utils/cloud-fetch');
+
+const SEARCH_COLUMNS = ['name', 'item_code', 'color', 'size', 'buyer_name', 'style_name', 'purchase_no', 'order_number'];
+function searchClause(text) {
+  const value = orValue(`%${text}%`);
+  return SEARCH_COLUMNS.map(col => `${col}.ilike.${value}`).join(',');
 }
 
 const ItemsRepo = {
@@ -72,17 +64,16 @@ const ItemsRepo = {
           console.warn('[ItemsRepo] Issue search lookup error:', e.message);
         }
 
-        let orClause = `name.ilike.%${filters.search}%,item_code.ilike.%${filters.search}%,color.ilike.%${filters.search}%,size.ilike.%${filters.search}%,buyer_name.ilike.%${filters.search}%,style_name.ilike.%${filters.search}%,purchase_no.ilike.%${filters.search}%,order_number.ilike.%${filters.search}%`;
+        let orClause = searchClause(filters.search);
         if (matchingItemIdsFromSearch.length > 0) {
           orClause += `,id.in.(${matchingItemIdsFromSearch.join(',')})`;
         }
         query = query.or(orClause);
       }
-      if (filters.lowStock) {
-        query = query.lte('current_stock', 'min_stock_level');
-      }
 
-      const data = await fetchAll(query.order('name', { ascending: true }).order('id', { ascending: true }));
+      let data = await fetchAll(query.order('name', { ascending: true }));
+      // Comparing two columns is not possible in the query itself
+      if (filters.lowStock) data = data.filter(i => Number(i.current_stock) <= Number(i.min_stock_level));
 
       // Fire all supplementary queries in parallel instead of sequentially
       const [tiersMap, issueItemsData, targetIssuesData] = await Promise.all([
@@ -276,7 +267,7 @@ const ItemsRepo = {
         .from('items')
         .select('*, categories(name)')
         .eq('is_active', true)
-        .or(`name.ilike.%${query}%,item_code.ilike.%${query}%,color.ilike.%${query}%,size.ilike.%${query}%,buyer_name.ilike.%${query}%,style_name.ilike.%${query}%,purchase_no.ilike.%${query}%,order_number.ilike.%${query}%`)
+        .or(searchClause(query))
         .limit(50)
         .order('name', { ascending: true })
         .order('id', { ascending: true });
@@ -451,21 +442,45 @@ const ItemsRepo = {
     return dbPrepare(`UPDATE items SET conversion_rate = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(conversionRate, id);
   },
 
-  async adjustStock(id, delta) {
-    if (isCloudEnabled()) {
-      const supabase = getSupabase();
-      // Supabase rpc for atomic increment/decrement is preferred, but for now we'll use a direct update with a formula if supported or just the standard way
-      // Actually, Supabase doesn't support easy formulas in .update() without RPC.
-      // So we'll fetch and update, but since we are in a service we'll trust the atomic nature of SQL for local and do our best for cloud.
-      const { data, error: fetchErr } = await supabase.from('items').select('current_stock').eq('id', id).single();
-      if (fetchErr) throw fetchErr;
-      const { error } = await supabase.from('items')
-        .update({ current_stock: data.current_stock + delta, updated_at: new Date().toISOString() })
-        .eq('id', id);
-      if (error) throw error;
-      return true;
+  /**
+   * Add `delta` to current_stock and return { stockBefore, stockAfter }.
+   * In the cloud the update only goes through if the stock is still the value we read, and is
+   * tried again otherwise, so two PCs changing the same item cannot overwrite each other.
+   */
+  async changeStock(id, delta, { clampToZero = false } = {}) {
+    const next = (before, name) => {
+      const after = Math.round((before + Number(delta)) * 1e6) / 1e6;
+      if (after >= 0 || delta >= 0) return after;
+      if (clampToZero) return 0;
+      throw new Error(`Insufficient stock for "${name}". Available: ${before}, Requested: ${-delta}`);
+    };
+
+    if (!isCloudEnabled()) {
+      const row = dbPrepare('SELECT name, current_stock FROM items WHERE id = ?').get(id);
+      if (!row) throw new Error(`Item not found: ${id}`);
+      const stockBefore = Number(row.current_stock) || 0;
+      const stockAfter = next(stockBefore, row.name);
+      dbPrepare('UPDATE items SET current_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(stockAfter, id);
+      return { stockBefore, stockAfter };
     }
-    return dbPrepare(`UPDATE items SET current_stock = current_stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(delta, id);
+
+    const supabase = getSupabase();
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const { data: row, error } = await supabase.from('items').select('name, current_stock').eq('id', id).maybeSingle();
+      if (error) throw error;
+      if (!row) throw new Error(`Item not found: ${id}`);
+      const stockBefore = Number(row.current_stock) || 0;
+      const stockAfter = next(stockBefore, row.name);
+      let update = supabase.from('items')
+        .update({ current_stock: stockAfter, updated_at: new Date().toISOString() })
+        .eq('id', id);
+      update = row.current_stock === null ? update.is('current_stock', null) : update.eq('current_stock', row.current_stock);
+      const { data: changed, error: updateErr } = await update.select('id');
+      if (updateErr) throw updateErr;
+      if (changed && changed.length > 0) return { stockBefore, stockAfter };
+      await new Promise(resolve => setTimeout(resolve, 20 + Math.random() * 80 * (attempt + 1)));
+    }
+    throw new Error('This item is being changed on another PC right now. Please try again.');
   },
 
 
@@ -516,12 +531,12 @@ const ItemsRepo = {
   async getTotalValue(filters = {}) {
     if (isCloudEnabled()) {
       try {
-        const { data: tiers, error: tErr } = await getSupabase()
+        const tiers = await fetchAll(getSupabase()
           .from('item_price_tiers')
           .select('quantity, unit_price, currency, conversion_rate, items(item_code, notes, is_active)')
-          .gt('quantity', 0);
-        const scopedTiers = (tiers || []).filter(t => t.items?.is_active !== false && matchesScope(isSubcontractItem(t.items), filters));
-        if (!tErr && scopedTiers.length > 0) {
+          .gt('quantity', 0));
+        const scopedTiers = tiers.filter(t => t.items?.is_active !== false && matchesScope(isSubcontractItem(t.items), filters));
+        if (scopedTiers.length > 0) {
           const res = { BDT: 0, USD: 0 };
           scopedTiers.forEach(t => {
             const qty = Number(t.quantity) || 0;
@@ -536,7 +551,9 @@ const ItemsRepo = {
           });
           return res;
         }
-      } catch (e) {}
+      } catch (e) {
+        console.warn('[ItemsRepo] Price tiers not readable, using item prices:', e.message);
+      }
 
       const data = await fetchAll(
         getSupabase()
@@ -630,6 +647,7 @@ const ItemsRepo = {
       if (filters.styleName) query = query.eq('style_name', filters.styleName);
       if (filters.orderNumber) query = query.eq('order_number', filters.orderNumber);
       if (filters.purchaseNo) query = query.eq('purchase_no', filters.purchaseNo);
+      if (filters.search) query = query.or(searchClause(filters.search));
 
       const data = await fetchAll(query);
       return (data || [])
@@ -647,6 +665,10 @@ const ItemsRepo = {
     if (filters.styleName) { where.push('i.style_name = ?'); params.push(filters.styleName); }
     if (filters.orderNumber) { where.push('i.order_number = ?'); params.push(filters.orderNumber); }
     if (filters.purchaseNo) { where.push('i.purchase_no = ?'); params.push(filters.purchaseNo); }
+    if (filters.search) {
+      where.push(`(${SEARCH_COLUMNS.map(col => `i.${col} LIKE ?`).join(' OR ')})`);
+      params.push(...SEARCH_COLUMNS.map(() => `%${filters.search}%`));
+    }
 
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     return dbPrepare(`SELECT i.*, c.name as category_name FROM items i LEFT JOIN categories c ON i.category_id = c.id ${w} ORDER BY (i.current_stock - i.min_stock_level) ASC`).all(...params)
@@ -667,21 +689,21 @@ const ItemsRepo = {
         .from('items')
         .select('id, item_code, name, is_active')
         .eq('is_active', true)
-        .ilike('name', cleanName);
+        .ilike('name', escapeLike(cleanName));
 
-      if (cleanSize) query = query.ilike('size', cleanSize);
+      if (cleanSize) query = query.ilike('size', escapeLike(cleanSize));
       else query = query.or('size.is.null,size.eq.');
 
-      if (cleanColor) query = query.ilike('color', cleanColor);
+      if (cleanColor) query = query.ilike('color', escapeLike(cleanColor));
       else query = query.or('color.is.null,color.eq.');
 
-      if (cleanStyle) query = query.ilike('style_name', cleanStyle);
+      if (cleanStyle) query = query.ilike('style_name', escapeLike(cleanStyle));
       else query = query.or('style_name.is.null,style_name.eq.');
 
-      if (cleanOrder) query = query.ilike('order_number', cleanOrder);
+      if (cleanOrder) query = query.ilike('order_number', escapeLike(cleanOrder));
       else query = query.or('order_number.is.null,order_number.eq.');
 
-      if (cleanPO) query = query.ilike('purchase_no', cleanPO);
+      if (cleanPO) query = query.ilike('purchase_no', escapeLike(cleanPO));
       else query = query.or('purchase_no.is.null,purchase_no.eq.');
 
       const { data, error } = await query.limit(1);

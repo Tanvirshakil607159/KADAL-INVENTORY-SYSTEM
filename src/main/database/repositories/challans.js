@@ -1,5 +1,6 @@
 const { dbPrepare, dbTransaction, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const { fetchAllRows } = require('../../utils/cloud-fetch');
 const {
   isSubcontractChallan,
   encodeSubcontractText,
@@ -12,6 +13,21 @@ const {
   getAffectedPiIdsForChallanCloud,
   syncAffectedPisCloud,
 } = require('../../../shared/multi-pi-reconciliation');
+
+/** { itemId: quantity delivered on active challans } for the given items. */
+async function fetchShippedTotals(supabase, itemIds = []) {
+  const ids = [...new Set(itemIds.map(Number).filter(Boolean))];
+  const totals = {};
+  for (let i = 0; i < ids.length; i += 200) {
+    const rows = await fetchAllRows(supabase
+      .from('challan_items')
+      .select('item_id, quantity, challans!inner(status)')
+      .in('item_id', ids.slice(i, i + 200))
+      .eq('challans.status', 'ACTIVE'));
+    for (const r of rows) totals[r.item_id] = (totals[r.item_id] || 0) + (Number(r.quantity) || 0);
+  }
+  return totals;
+}
 
 function getAffectedPiIdsSqlite(challanId) {
   const pids = new Set();
@@ -51,6 +67,13 @@ async function syncAffectedPisSqlite(piIds = []) {
       console.warn('[ChallansRepo] Error syncing SQLite PI:', e.message);
     }
   }
+}
+
+/** RECEIVED when every line is complete, PARTIAL when something arrived, else PENDING. */
+function receiptStatus(lines) {
+  const received = lines.map(l => Number(l.received_quantity) || 0);
+  if (lines.every((l, i) => received[i] >= (Number(l.quantity) || 0))) return 'RECEIVED';
+  return received.some(q => q > 0) ? 'PARTIAL' : 'PENDING';
 }
 
 // Sequence part of "<prefix>-<yyyymmdd>-<seq>[-REJ]". Reading what follows the known head keeps
@@ -105,15 +128,14 @@ const ChallansRepo = {
         *,
         users!challans_created_by_fkey (full_name),
         challan_items (id, item_id, pi_item_id, quantity, received_quantity, items (name, buyer_name, style_name, order_number, purchase_no))
-      `).order('challan_date', { ascending: false }).limit(filters.limit || 2000);
+      `).order('challan_date', { ascending: false });
 
       if (filters.status) query = query.eq('status', filters.status);
       if (filters.receivedStatus) query = query.eq('received_status', filters.receivedStatus);
       if (filters.dateFrom) query = query.gte('challan_date', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('challan_date', dayEndIso(filters.dateTo));
 
-      const { data, error } = await query;
-      if (error) throw error;
+      const data = await fetchAllRows(query, { limit: filters.limit });
 
       await enrichChallansWithMultiPiCloud(supabase, data || []);
 
@@ -222,7 +244,7 @@ const ChallansRepo = {
 
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-    const limit = filters.limit || 2000;
+    const limit = Number(filters.limit) || -1; // -1 = no limit in SQLite
     return dbPrepare(`SELECT c.*, u.full_name as created_by_name, pi.pi_number,
       (SELECT COUNT(*) FROM challan_items ci WHERE ci.challan_id = c.id) as item_count, 
       (SELECT COALESCE(SUM(ci.quantity), 0) FROM challan_items ci WHERE ci.challan_id = c.id) as total_quantity,
@@ -247,14 +269,14 @@ const ChallansRepo = {
   },
 
   async getDetailedHistory(filters = {}) {
-    const limitCount = filters.limit || 1000;
+    const limitCount = Number(filters.limit) || Infinity;
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       let query = supabase.from('challan_items').select(`
         id, quantity, unit, notes, challan_id,
         challans!inner(challan_number, challan_date, receiver_name, notes, status, created_at, users!challans_created_by_fkey(full_name)),
         items!inner(*, categories(name))
-      `).order('challan_date', { foreignTable: 'challans', ascending: false });
+      `);
 
       if (filters.status) query = query.eq('challans.status', filters.status);
       if (filters.dateFrom) query = query.gte('challans.challan_date', dayStartIso(filters.dateFrom));
@@ -266,40 +288,13 @@ const ChallansRepo = {
       if (filters.purchaseNo) query = query.eq('items.purchase_no', filters.purchaseNo);
       if (filters.categoryId) query = query.eq('items.category_id', filters.categoryId);
 
-      let data = [];
-      let page = 0;
-      let pageSize = 1000;
-      while (data.length < limitCount) {
-        const from = page * pageSize;
-        const to = from + pageSize - 1;
-        const { data: pageData, error } = await query.range(from, to);
-        if (error) throw error;
-        if (!pageData || pageData.length === 0) break;
-        data = data.concat(pageData);
-        if (pageData.length < pageSize) break;
-        page++;
-      }
-      
-      // Enforce the requested limit exactly just in case
-      if (data.length > limitCount) {
-        data = data.slice(0, limitCount);
-      }
+      // Sorting by the parent challan is not possible in the query, so read all rows, sort, then cut
+      let data = await fetchAllRows(query);
+      data = data.filter(row => matchesScope(isSubcontractChallan(row.challans), filters));
+      data.sort((a, b) => (new Date(b.challans.challan_date || 0) - new Date(a.challans.challan_date || 0)) || (b.id - a.id));
+      if (!filters.search) data = data.slice(0, limitCount);
 
-      // Optimize: Fetch all totals in one go instead of a loop
-      const itemIds = [...new Set(data.map(r => r.items.id))];
-      const { data: allTotals, error: totalErr } = await supabase
-        .from('challan_items')
-        .select('item_id, quantity, challans!inner(status)')
-        .in('item_id', itemIds)
-        .eq('challans.status', 'ACTIVE');
-
-      if (totalErr) throw totalErr;
-
-      // Map totals by itemId
-      const totalMap = {};
-      (allTotals || []).forEach(t => {
-        totalMap[t.item_id] = (totalMap[t.item_id] || 0) + t.quantity;
-      });
+      const totalMap = await fetchShippedTotals(supabase, data.map(r => r.items.id));
 
       let result = data.map(row => {
         const item = row.items;
@@ -345,7 +340,7 @@ const ChallansRepo = {
           r.style_name?.toLowerCase().includes(s) ||
           r.order_number?.toLowerCase().includes(s) ||
           r.purchase_no?.toLowerCase().includes(s)
-        );
+        ).slice(0, limitCount);
       }
 
       return result;
@@ -390,7 +385,7 @@ const ChallansRepo = {
       LEFT JOIN categories cat ON i.category_id = cat.id
       LEFT JOIN users u ON c.created_by = u.id
       ${w}
-      ORDER BY c.challan_date DESC LIMIT ${Number(limitCount)}
+      ORDER BY c.challan_date DESC, ci.id DESC
     `;
     const results = dbPrepare(sql).all(...params);
     return results
@@ -398,7 +393,8 @@ const ChallansRepo = {
       .map(r => ({
         ...r,
         balance: (r.order_quantity || 0) - r.total_shipped
-      }));
+      }))
+      .slice(0, limitCount);
   },
 
 
@@ -426,15 +422,7 @@ const ChallansRepo = {
 
         // Optimize: Batch fetch shipped totals
         const itemIds = (itemsData || []).map(ci => ci.item_id);
-        const { data: allShipped } = await supabase.from('challan_items')
-          .select('item_id, quantity, challans!inner(status)')
-          .in('item_id', itemIds)
-          .eq('challans.status', 'ACTIVE');
-        
-        const totalMap = {};
-        (allShipped || []).forEach(s => {
-          totalMap[s.item_id] = (totalMap[s.item_id] || 0) + s.quantity;
-        });
+        const totalMap = await fetchShippedTotals(supabase, itemIds);
 
         challan.items = (itemsData || []).map(ci => {
           const item = ci.items || {};
@@ -507,15 +495,7 @@ const ChallansRepo = {
 
         // Optimize: Batch fetch shipped totals
         const itemIds = (itemsData || []).map(ci => ci.item_id);
-        const { data: allShipped } = await supabase.from('challan_items')
-          .select('item_id, quantity, challans!inner(status)')
-          .in('item_id', itemIds)
-          .eq('challans.status', 'ACTIVE');
-        
-        const totalMap = {};
-        (allShipped || []).forEach(s => {
-          totalMap[s.item_id] = (totalMap[s.item_id] || 0) + s.quantity;
-        });
+        const totalMap = await fetchShippedTotals(supabase, itemIds);
 
         challan.items = (itemsData || []).map(ci => {
           const item = ci.items || {};
@@ -609,6 +589,8 @@ const ChallansRepo = {
           .single();
         if (!truckColErr && withTruckCol) {
           challan = withTruckCol;
+        } else if (truckColErr && !/truck_number/i.test(truckColErr.message || '')) {
+          throw truckColErr;
         }
       }
       if (!challan) {
@@ -729,7 +711,8 @@ const ChallansRepo = {
 
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      await supabase.from('challans').update({ pi_id: parsedPiId, updated_at: new Date().toISOString() }).eq('id', parsedChallanId);
+      const { error: linkErr } = await supabase.from('challans').update({ pi_id: parsedPiId, updated_at: new Date().toISOString() }).eq('id', parsedChallanId);
+      if (linkErr) throw linkErr;
 
       for (const ci of (challan.items || [])) {
         const matched = (pi.items || []).find(piIt => piIt.item_id === ci.item_id || piIt.id === ci.pi_item_id);
@@ -771,30 +754,33 @@ const ChallansRepo = {
     }
 
     if (isCloudEnabled()) {
-      try {
-        const supabase = getSupabase();
-        if (items && Array.isArray(items)) {
-          for (const it of items) {
-            await supabase.from('challan_items').update({
-              received_quantity: Number(it.receivedQuantity) || 0,
-              rejection_quantity: Number(it.rejectionQuantity) || 0
-            }).eq('id', it.id);
-          }
-        }
-        await supabase.from('challans').update({
-          received_status: finalStatus,
-          received_at: dateVal,
-          received_by: receivedBy || 'Recipient',
-          received_notes: receivedNotes || null,
-          updated_at: new Date().toISOString()
-        }).eq('id', id);
-        const cloudAffectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
-        if (cloudAffectedPiIds.length > 0) {
-          await syncAffectedPisCloud(supabase, cloudAffectedPiIds);
-        }
-      } catch (cloudErr) {
-        console.warn('[ChallansRepo] Cloud receiveChallan failed:', cloudErr.message);
+      const supabase = getSupabase();
+      const fail = (error) => new Error(`Receipt was not saved to the cloud: ${error?.message || 'please try again'}`);
+      for (const it of (Array.isArray(items) ? items : [])) {
+        const { error } = await supabase.from('challan_items').update({
+          received_quantity: Number(it.receivedQuantity) || 0,
+          rejection_quantity: Number(it.rejectionQuantity) || 0
+        }).eq('id', it.id);
+        if (error) throw fail(error);
       }
+
+      const { data: lines, error: linesErr } = await supabase.from('challan_items').select('quantity, received_quantity').eq('challan_id', id);
+      if (linesErr) throw fail(linesErr);
+      if (lines && lines.length > 0) finalStatus = receiptStatus(lines);
+
+      const { data: updated, error: headErr } = await supabase.from('challans').update({
+        received_status: finalStatus,
+        received_at: dateVal,
+        received_by: receivedBy || 'Recipient',
+        received_notes: receivedNotes || null,
+        updated_at: new Date().toISOString()
+      }).eq('id', id).select('id');
+      if (headErr) throw fail(headErr);
+      if (!updated || updated.length === 0) throw fail({ message: 'the challan was not found' });
+
+      const cloudAffectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
+      if (cloudAffectedPiIds.length > 0) await syncAffectedPisCloud(supabase, cloudAffectedPiIds);
+      return { success: true, receivedStatus: finalStatus };
     }
 
     if (items && Array.isArray(items)) {
@@ -809,17 +795,7 @@ const ChallansRepo = {
 
     // Determine overall received_status
     const updatedItems = dbPrepare(`SELECT quantity, received_quantity FROM challan_items WHERE challan_id = ?`).all(id);
-    if (updatedItems.length > 0) {
-      let allFull = true;
-      let anyReceived = false;
-      for (const it of updatedItems) {
-        const q = Number(it.quantity) || 0;
-        const r = Number(it.received_quantity) || 0;
-        if (r < q) allFull = false;
-        if (r > 0) anyReceived = true;
-      }
-      finalStatus = allFull ? 'RECEIVED' : (anyReceived ? 'PARTIAL' : 'PENDING');
-    }
+    if (updatedItems.length > 0) finalStatus = receiptStatus(updatedItems);
 
     dbPrepare(`
       UPDATE challans 
@@ -922,12 +898,11 @@ const ChallansRepo = {
   async getTodayCount(filters = {}) {
     if (isCloudEnabled()) {
       const today = require('../../utils/date-range').todayLocal();
-      const { data, error } = await getSupabase()
+      const data = await fetchAllRows(getSupabase()
         .from('challans')
         .select('id, challan_number, notes')
         .gte('challan_date', dayStartIso(today))
-        .lte('challan_date', dayEndIso(today));
-      if (error) throw error;
+        .lte('challan_date', dayEndIso(today)));
       return (data || []).filter(c => matchesScope(isSubcontractChallan(c), filters)).length;
     }
     const todayLocal = require('../../utils/date-range').todayLocal();
@@ -959,7 +934,10 @@ const ChallansRepo = {
     const ApprovalsRepo = require('./approvals');
     
     // 1. Get all active challans that have NO gate pass (confirmed or pending)
-    const allActive = await this.getAll({ status: 'ACTIVE' });
+    const rows = isCloudEnabled()
+      ? await fetchAllRows(getSupabase().from('challans').select('id, challan_number, notes').eq('status', 'ACTIVE'))
+      : dbPrepare("SELECT id, challan_number, notes FROM challans WHERE status = 'ACTIVE'").all();
+    const allActive = rows.filter(c => matchesScope(isSubcontractChallan(c), {}));
     const usedIds = await GatePassRepo.getUsedChallanIds();
     const activeUnpassedCount = allActive.filter(c => !usedIds.includes(c.id)).length;
 
@@ -1044,11 +1022,10 @@ const ChallansRepo = {
 
   async getAllTotalDelivered() {
     if (isCloudEnabled()) {
-      const { data, error } = await getSupabase()
+      const data = await fetchAllRows(getSupabase()
         .from('challan_items')
         .select('item_id, quantity, challans!inner(status)')
-        .eq('challans.status', 'ACTIVE');
-      if (error) throw error;
+        .eq('challans.status', 'ACTIVE'));
       const map = {};
       (data || []).forEach(d => {
         map[d.item_id] = (map[d.item_id] || 0) + d.quantity;
@@ -1069,12 +1046,11 @@ const ChallansRepo = {
 
   async getTotalDelivered(itemId) {
     if (isCloudEnabled()) {
-      const { data, error } = await getSupabase()
+      const data = await fetchAllRows(getSupabase()
         .from('challan_items')
         .select('quantity, challans!inner(status)')
         .eq('item_id', itemId)
-        .eq('challans.status', 'ACTIVE');
-      if (error) throw error;
+        .eq('challans.status', 'ACTIVE'));
       return (data || []).reduce((sum, d) => sum + d.quantity, 0);
     }
     const r = dbPrepare(`
@@ -1089,11 +1065,13 @@ const ChallansRepo = {
   async clearChallanHistory() {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      await supabase.from('gate_passes').delete().neq('id', 0);
-      await supabase.from('challan_items').delete().neq('id', 0);
-      await supabase.from('challans').delete().neq('id', 0);
-      // We also need to clear stock transactions related to challans to keep history consistent
-      await supabase.from('stock_transactions').delete().not('challan_id', 'is', null);
+      const run = async (query) => { const { error } = await query; if (error) throw error; };
+      await run(supabase.from('gate_passes').delete().neq('id', 0));
+      // Stock history of challans goes too, so it stays consistent. It points at the challans, so it goes first.
+      await run(supabase.from('proforma_invoice_items').update({ challan_id: null }).not('challan_id', 'is', null));
+      await run(supabase.from('stock_transactions').delete().not('challan_id', 'is', null));
+      await run(supabase.from('challan_items').delete().neq('id', 0));
+      await run(supabase.from('challans').delete().neq('id', 0));
       return true;
     }
 
@@ -1152,10 +1130,12 @@ const ChallansRepo = {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       const affectedPiIds = await getAffectedPiIdsForChallanCloud(supabase, id);
-      await supabase.from('stock_transactions').delete().eq('challan_id', id);
-      await supabase.from('challan_items').delete().eq('challan_id', id);
-      const { error } = await supabase.from('challans').delete().eq('id', id);
-      if (error) throw error;
+      const run = async (query) => { const { data, error } = await query; if (error) throw error; return data; };
+      await run(supabase.from('proforma_invoice_items').update({ challan_id: null }).eq('challan_id', id));
+      await run(supabase.from('stock_transactions').delete().eq('challan_id', id));
+      await run(supabase.from('challan_items').delete().eq('challan_id', id));
+      const deleted = await run(supabase.from('challans').delete().eq('id', id).select('id'));
+      if (!deleted || deleted.length === 0) throw new Error('Challan not found or already deleted');
 
       if (affectedPiIds.length > 0) {
         await syncAffectedPisCloud(supabase, affectedPiIds);

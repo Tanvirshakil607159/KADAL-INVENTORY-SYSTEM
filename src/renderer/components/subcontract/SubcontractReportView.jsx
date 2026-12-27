@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import SearchableSelect from '../ui/SearchableSelect';
 import useStore from '../../store/useStore';
+import { todayLocal } from '../../utils/localDate';
 
 const NUMERIC_SORT_KEYS = new Set([
   'intake_or_order_qty', 'issued_qty', 'consumed_qty', 'wip_qty', 'produced_qty',
@@ -254,7 +255,7 @@ export default function SubcontractReportView() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Subcontract_Report_${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `Subcontract_Report_${todayLocal()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

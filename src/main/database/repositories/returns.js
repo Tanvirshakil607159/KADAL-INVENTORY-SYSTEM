@@ -1,5 +1,6 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
-const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
+const { dayStartIso, dayEndIso, dayStartSql, dayEndSql } = require('../../utils/date-range');
+const { fetchAllRows } = require('../../utils/cloud-fetch');
 
 const ReturnsRepo = {
   async getAll(filters = {}) {
@@ -16,8 +17,7 @@ const ReturnsRepo = {
       if (filters.dateFrom) query = query.gte('return_date', dayStartIso(filters.dateFrom));
       if (filters.dateTo) query = query.lte('return_date', dayEndIso(filters.dateTo));
 
-      const { data, error } = await query;
-      if (error) throw error;
+      const data = await fetchAllRows(query);
       return data.map(r => ({
         ...r,
         issue_id_str: r.issues?.issue_id,
@@ -111,7 +111,11 @@ const ReturnsRepo = {
         notes: item.notes || null
       }));
       const { error: itemsError } = await supabase.from('return_items').insert(returnItems);
-      if (itemsError) throw itemsError;
+      if (itemsError) {
+        // Don't leave a return without items behind
+        await supabase.from('returns').delete().eq('id', ret.id);
+        throw itemsError;
+      }
 
       return ret.id;
     }

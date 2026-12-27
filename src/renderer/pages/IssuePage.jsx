@@ -3,6 +3,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import useStore from '../store/useStore';
 import PaginationBar from '../components/common/PaginationBar';
 import { Send, RotateCcw, BarChart3, Plus, Trash2, FileSpreadsheet, FileText, Search, Package, Eye, Clock, Filter, X, AlertCircle } from 'lucide-react';
+import { todayLocal } from '../utils/localDate';
 
 const TABS = [
   { id: 'entry', label: 'Issue Entry', icon: Send },
@@ -44,7 +45,7 @@ function IssueEntryTab({ addToast, user, subcontract = false }) {
   } = useStore();
   const [scIssueForm, setScIssueForm] = useState({
     issueType: 'FACTORY', recipientId: '', recipientName: '',
-    issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '',
+    issueDate: todayLocal(), expectedReturnDate: '',
     remarks: '', attachmentPath: ''
   });
   const [scIssueItems, setScIssueItems] = useState([]);
@@ -56,7 +57,7 @@ function IssueEntryTab({ addToast, user, subcontract = false }) {
     if (subcontract) {
       setScIssueForm({
         issueType: 'FACTORY', recipientId: '', recipientName: '',
-        issueDate: new Date().toISOString().split('T')[0], expectedReturnDate: '',
+        issueDate: todayLocal(), expectedReturnDate: '',
         remarks: '', attachmentPath: ''
       });
       setScIssueItems([]);
@@ -1040,7 +1041,7 @@ function ReturnTab({ addToast, subcontract = false }) {
   const [selectedIssue, setSelectedIssue] = useState(null);
   const [returnItems, setReturnItems] = useState([]);
   const [submitting, setSubmitting] = useState(false);
-  const [returnDate, setReturnDate] = useState(new Date().toISOString().split('T')[0]);
+  const [returnDate, setReturnDate] = useState(todayLocal());
   const [remarks, setRemarks] = useState('');
 
   useEffect(() => { loadIssues(); }, []);

@@ -1,4 +1,4 @@
-const { ipcMain, app } = require('electron');
+const { ipcMain, app, safeStorage } = require('electron');
 const AuthService = require('./services/auth-service');
 const InventoryService = require('./services/inventory-service');
 const ChallanService = require('./services/challan-service');
@@ -39,10 +39,17 @@ const UserAccountService = require('./services/user-account-service');
 function wrapHandler(fn) {
   return async (event, ...args) => {
     try {
-      return { success: true, data: await fn(...args) };
+      const data = await fn(...args);
+      // A service that refuses (wrong password, invalid transfer) answers { success: false, error }.
+      // Pass that on as a failure instead of wrapping it in a success.
+      if (data && data.success === false && !data.canceled) {
+        return { success: false, error: data.error || 'The action could not be completed.', data };
+      }
+      return { success: true, data };
     } catch (err) {
-      console.error('[IPC Error]', err.message);
-      return { success: false, error: err.message };
+      const message = err?.message || String(err); // sql.js throws plain text
+      console.error('[IPC Error]', message);
+      return { success: false, error: message };
     }
   };
 }
@@ -71,6 +78,15 @@ const Access = {
     return Object.keys(p).some(k => k.startsWith('settings_') && k !== 'settings_appearance' && isGranted(p[k]));
   },
 };
+// Same rules as the buttons on the screens
+const hasRole = (user, ...roles) => roles.includes(roleOf(user));
+const mayWrite = (user, ...keys) => { const p = permsOf(user); return keys.some(k => isGranted(p[k])); };
+Object.assign(Access, {
+  admin: (user) => hasRole(user, 'Admin', 'Super Admin'),
+  cancelChallan: (user) => Access.admin(user) || mayWrite(user, 'challan', 'subcontract'),
+  deletePi: (user) => Access.admin(user) || mayWrite(user, 'finance', 'finance_pi'),
+  handleRequisition: (user) => Access.admin(user) || hasRole(user, 'Operator', 'Inventory'),
+});
 function guarded(check, fn) {
   return wrapHandler(async (...args) => {
     const user = AuthService.getCurrentUser();
@@ -110,6 +126,17 @@ function registerIpcHandlers() {
     return AuthService.register(username, password, fullName);
   }));
   
+  // "Remember me": the password is kept encrypted for this Windows user, never as plain text
+  ipcMain.handle('auth:protectPassword', wrapHandler((password) => {
+    if (!safeStorage?.isEncryptionAvailable()) return null;
+    return safeStorage.encryptString(String(password)).toString('base64');
+  }));
+
+  ipcMain.handle('auth:revealPassword', wrapHandler((protectedText) => {
+    if (!safeStorage?.isEncryptionAvailable()) return null;
+    return safeStorage.decryptString(Buffer.from(String(protectedText), 'base64'));
+  }));
+
   ipcMain.handle('auth:syncSession', wrapHandler((user) => {
     return AuthService.syncSession(user);
   }));
@@ -222,7 +249,7 @@ function registerIpcHandlers() {
     return InventoryService.update(id, data);
   }));
 
-  ipcMain.handle('items:delete', wrapHandler((id) => {
+  ipcMain.handle('items:delete', guarded(Access.admin, (id) => {
     return InventoryService.delete(id);
   }));
 
@@ -276,7 +303,7 @@ function registerIpcHandlers() {
     return ChallanService.create(data);
   }));
 
-  ipcMain.handle('challans:cancel', wrapHandler((id, reason) => {
+  ipcMain.handle('challans:cancel', guarded(Access.cancelChallan, (id, reason) => {
     return ChallanService.cancel(id, reason);
   }));
 
@@ -336,7 +363,7 @@ function registerIpcHandlers() {
     return ExcelGenerator.generateReport(`Challan-${challan.challan_number}`, columns, challan.items, settings, { subtitles });
   }));
 
-  ipcMain.handle('challans:delete', wrapHandler(async (id) => {
+  ipcMain.handle('challans:delete', guarded(Access.admin, async (id) => {
     return ChallanService.delete(id);
   }));
 
@@ -388,7 +415,7 @@ function registerIpcHandlers() {
   ipcMain.handle('gatePass:getUsedChallanIds', wrapHandler(async () => {
     return await GatePassRepo.getUsedChallanIds();
   }));
-  ipcMain.handle('gatePass:delete', wrapHandler((id) => {
+  ipcMain.handle('gatePass:delete', guarded(Access.admin, (id) => {
     return GatePassRepo.delete(id);
   }));
 
@@ -526,7 +553,7 @@ function registerIpcHandlers() {
   }
 
   ipcMain.handle('reports:exportExcel', wrapHandler(async (type, data, options) => {
-    const settings = SettingsRepo.getAll();
+    const settings = await SettingsRepo.getAll();
     const columns = getReportColumns(type);
     const excelOptions = buildMonthlyMovementExportOptions(type, data, options);
     const reportTitle = options?.reportTitle || getReportTitle(type);
@@ -554,7 +581,7 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle('reports:exportPdf', wrapHandler(async (type, data, options) => {
-    const settings = SettingsRepo.getAll();
+    const settings = await SettingsRepo.getAll();
     const columns = getReportColumns(type);
     const pdfOptions = buildMonthlyMovementExportOptions(type, data, options);
     const reportTitle = options?.reportTitle || getReportTitle(type);
@@ -588,7 +615,7 @@ function registerIpcHandlers() {
   }));
 
   // ==================== BACKUP ====================
-  ipcMain.handle('backup:create', wrapHandler(() => {
+  ipcMain.handle('backup:create', guarded(Access.backup, () => {
     const result = BackupService.create();
     AuditLogsRepo.create({
       userId: AuthService.getCurrentUser()?.id,
@@ -615,7 +642,7 @@ function registerIpcHandlers() {
     return BackupService.selectDirectory();
   }));
 
-  ipcMain.handle('backup:download', wrapHandler(async (filePath) => {
+  ipcMain.handle('backup:download', guarded(Access.backup, async (filePath) => {
     return BackupService.download(filePath);
   }));
 
@@ -633,7 +660,7 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle('approvals:reject', wrapHandler((id, notes) => ApprovalService.reject(id, notes)));
-  ipcMain.handle('approvals:updateData', wrapHandler((id, data) => ApprovalsRepo.updateData(id, data)));
+  ipcMain.handle('approvals:updateData', wrapHandler((id, data) => ApprovalService.updateData(id, data)));
 
   // ==================== SETTINGS ====================
   ipcMain.handle('settings:getAll', wrapHandler(async () => {
@@ -723,7 +750,7 @@ function registerIpcHandlers() {
   }));
 
   // ==================== AUDIT ====================
-  ipcMain.handle('audit:getLogs', wrapHandler((filters) => {
+  ipcMain.handle('audit:getLogs', guarded(Access.admin, (filters) => {
     return AuditLogsRepo.getAll(filters);
   }));
 
@@ -761,6 +788,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('warehouses:transferStock', wrapHandler(async (data) => {
     const user = await AuthService.getCurrentUser();
+    if (!user) throw new Error('Please log in again.');
     return WarehouseService.transferStock(data, user);
   }));
 
@@ -912,16 +940,16 @@ function registerIpcHandlers() {
   ipcMain.handle('production:getAll', wrapHandler((filters) => ProductionRepo.getAll(filters)));
   ipcMain.handle('production:create', wrapHandler((data) => ProductionRepo.create(data)));
   ipcMain.handle('production:createBatch', wrapHandler((data) => ProductionRepo.createBatch(data)));
-  ipcMain.handle('production:delete', wrapHandler((id) => ProductionRepo.delete(id)));
+  ipcMain.handle('production:delete', guarded(Access.admin, (id) => ProductionRepo.delete(id, AuthService.getCurrentUser()?.id)));
 
   // ==================== REQUISITIONS ====================
   ipcMain.handle('requisitions:getAll', wrapHandler((filters) => RequisitionService.getAll(filters)));
   ipcMain.handle('requisitions:getById', wrapHandler((id) => RequisitionService.getById(id)));
   ipcMain.handle('requisitions:create', wrapHandler((data) => RequisitionService.create(data)));
-  ipcMain.handle('requisitions:approve', wrapHandler((id, notes) => RequisitionService.approve(id, notes)));
-  ipcMain.handle('requisitions:reject', wrapHandler((id, notes) => RequisitionService.reject(id, notes)));
-  ipcMain.handle('requisitions:cancel', wrapHandler((id, notes) => RequisitionService.cancel(id, notes)));
-  ipcMain.handle('requisitions:fulfill', wrapHandler((id) => RequisitionService.fulfill(id)));
+  ipcMain.handle('requisitions:approve', guarded(Access.admin, (id, notes) => RequisitionService.approve(id, notes)));
+  ipcMain.handle('requisitions:reject', guarded(Access.admin, (id, notes) => RequisitionService.reject(id, notes)));
+  ipcMain.handle('requisitions:cancel', guarded(Access.handleRequisition, (id, notes) => RequisitionService.cancel(id, notes)));
+  ipcMain.handle('requisitions:fulfill', guarded(Access.handleRequisition, (id) => RequisitionService.fulfill(id)));
   ipcMain.handle('requisitions:delete', wrapHandler((id) => RequisitionService.deleteRequisition(id)));
   ipcMain.handle('requisitions:getNextNumber', wrapHandler(() => RequisitionService.getNextNumber()));
   ipcMain.handle('requisitions:getFieldSuggestions', wrapHandler((field, query) => RequisitionService.getFieldSuggestions(field, query)));
@@ -981,35 +1009,39 @@ function registerIpcHandlers() {
     return FinanceService.update(id, clean);
   }));
 
-  ipcMain.handle('finance:delete', wrapHandler((id) => {
+  ipcMain.handle('finance:delete', guarded(Access.deletePi, (id) => {
     return FinanceService.delete(id);
   }));
 
-  ipcMain.handle('finance:resetAll', wrapHandler(async () => {
+  ipcMain.handle('finance:resetAll', guarded(Access.maintenance, async () => {
     const { getSupabase, isCloudEnabled, dbPrepare, saveDatabase } = require('./database/connection');
     
     // Cloud Reset
     if (isCloudEnabled()) {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('proforma_invoice_items').delete().neq('id', 0);
-        await supabase.from('challan_items').update({ pi_item_id: null }).neq('id', 0);
-        await supabase.from('challans').update({ pi_id: null }).neq('id', 0);
-        await supabase.from('proforma_invoices').delete().neq('id', 0);
-        await supabase.from('settings').delete().or('key.ilike.seq:pi:%,key.ilike.seq:bill:%');
+        const run = async (query) => { const { error } = await query; if (error) throw error; };
+        await run(supabase.from('challan_items').update({ pi_item_id: null }).not('pi_item_id', 'is', null));
+        await run(supabase.from('challans').update({ pi_id: null }).not('pi_id', 'is', null));
+        await run(supabase.from('proforma_invoice_items').delete().neq('id', 0));
+        await run(supabase.from('proforma_invoices').delete().neq('id', 0));
+        for (const key of ['seq:pi:%', 'seq:bill:%', 'seq:sc_pi:%', 'seq:sc_bill:%']) {
+          await run(supabase.from('settings').delete().like('key', key));
+        }
       }
     }
     
     // Local Reset
     try {
-      dbPrepare('DELETE FROM proforma_invoice_items').run();
       dbPrepare('UPDATE challan_items SET pi_item_id = NULL').run();
       dbPrepare('UPDATE challans SET pi_id = NULL').run();
+      dbPrepare('DELETE FROM proforma_invoice_items').run();
       dbPrepare('DELETE FROM proforma_invoices').run();
-      dbPrepare('DELETE FROM settings WHERE key LIKE "seq:pi:%" OR key LIKE "seq:bill:%"').run();
+      dbPrepare("DELETE FROM settings WHERE key LIKE 'seq:pi:%' OR key LIKE 'seq:bill:%' OR key LIKE 'seq:sc_pi:%' OR key LIKE 'seq:sc_bill:%'").run();
       if (typeof saveDatabase === 'function') saveDatabase();
     } catch (err) {
       console.error('[FinanceReset] Failed to reset local database:', err);
+      if (!isCloudEnabled()) throw err;
     }
     return true;
   }));

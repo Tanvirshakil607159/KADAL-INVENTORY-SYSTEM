@@ -1,9 +1,12 @@
 const { getSupabase, isCloudEnabled } = require('../database/connection');
 
 let subscriptions = [];
+let windowRef = null;
 
 const CloudSyncService = {
   init(mainWindow) {
+    if (mainWindow) windowRef = mainWindow;
+    this.destroy();
     if (!isCloudEnabled()) return;
     if (!mainWindow) return;
 
@@ -37,8 +40,14 @@ const CloudSyncService = {
     console.log('[CloudSync] Real-time sync active for:', tables.join(', '));
   },
 
+  // The cloud connection was changed in Settings: listen on the new one
+  restart() {
+    if (windowRef && !windowRef.isDestroyed()) this.init(windowRef);
+    else this.destroy();
+  },
+
   destroy() {
-    subscriptions.forEach(sub => sub.unsubscribe());
+    subscriptions.forEach(sub => { try { sub.unsubscribe(); } catch (e) {} });
     subscriptions = [];
   }
 };

@@ -1,4 +1,5 @@
 const { dbPrepare, getSupabase, isCloudEnabled } = require('../connection');
+const { escapeLike } = require('../../utils/cloud-fetch');
 
 const UsersRepo = {
   async getAll() {
@@ -48,7 +49,7 @@ const UsersRepo = {
       let query = getSupabase()
         .from('users')
         .select(`*, roles (name, permissions)`)
-        .ilike('username', username);
+        .ilike('username', escapeLike(username));
       
       if (activeOnly) query = query.eq('is_active', true);
       

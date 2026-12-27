@@ -1,7 +1,7 @@
 const ChallansRepo = require('../database/repositories/challans');
 const ItemsRepo = require('../database/repositories/items');
 const StockTransactionsRepo = require('../database/repositories/stock-transactions');
-const ItemPriceTiersRepo = require('../database/repositories/item-price-tiers');
+const StockService = require('./stock-service');
 const AuditLogsRepo = require('../database/repositories/audit-logs');
 const SettingsRepo = require('../database/repositories/settings');
 const AuthService = require('./auth-service');
@@ -103,30 +103,13 @@ const ChallanService = {
     const completedDeductions = [];
     try {
       for (const change of stockChanges) {
-        // Fetch freshest stock right before updating to catch any concurrent updates
-        const freshItem = await ItemsRepo.getById(change.item.itemId);
-        if (freshItem.current_stock < change.item.quantity) {
-          throw new Error(`Insufficient stock for "${freshItem.name}". Available: ${freshItem.current_stock}`);
-        }
-        
-        const freshStockBefore = freshItem.current_stock;
-        const freshStockAfter = freshStockBefore - change.item.quantity;
-        
-        await ItemsRepo.updateStock(change.item.itemId, freshStockAfter);
-        await ItemPriceTiersRepo.deductStockFIFO(change.item.itemId, change.item.quantity);
-        completedDeductions.push({
-          itemId: change.item.itemId,
-          quantity: change.item.quantity,
-          stockBefore: freshStockBefore,
-          stockAfter: freshStockAfter
-        });
+        const quantity = Number(change.item.quantity);
+        const { stockBefore, stockAfter } = await StockService.move(change.item.itemId, -quantity);
+        completedDeductions.push({ itemId: change.item.itemId, quantity, stockBefore, stockAfter });
       }
     } catch (err) {
       // Rollback any stock that was already deducted in this loop
-      for (const deduction of completedDeductions) {
-        await ItemsRepo.updateStock(deduction.itemId, deduction.stockBefore);
-        await ItemPriceTiersRepo.syncItemToStock(deduction.itemId);
-      }
+      await StockService.restore(completedDeductions);
       throw err;
     }
 
@@ -152,7 +135,7 @@ const ChallanService = {
           });
           break; // Success
         } catch (err) {
-          if (err.message.includes('already exists') && attempts < 4) {
+          if (/already exists|duplicate key/i.test(err.message) && attempts < 4) {
             attempts++;
             console.warn(`[ChallanService] Challan number collision: "${challanNumber}" taken. Retrying (${attempts}/5)...`);
             continue;
@@ -162,10 +145,7 @@ const ChallanService = {
       }
     } catch (err) {
       // Rollback all stock updates if challan creation completely fails
-      for (const deduction of completedDeductions) {
-        await ItemsRepo.updateStock(deduction.itemId, deduction.stockBefore);
-        await ItemPriceTiersRepo.syncItemToStock(deduction.itemId);
-      }
+      await StockService.restore(completedDeductions);
       throw err;
     }
 
@@ -204,12 +184,9 @@ const ChallanService = {
       const dbItem = await ItemsRepo.getById(item.item_id);
       if (!dbItem) continue;
       
-      const stockBefore = dbItem.current_stock;
-      await ItemsRepo.adjustStock(item.item_id, item.quantity);
-      await ItemPriceTiersRepo.addStockTier(item.item_id, item.quantity, dbItem.unit_price, dbItem.currency, dbItem.conversion_rate);
-      
-      // Update transaction log with accurate "after" value
-      const stockAfter = stockBefore + item.quantity;
+      const { stockBefore, stockAfter } = await StockService.move(item.item_id, item.quantity, {
+        price: { unitPrice: dbItem.unit_price, currency: dbItem.currency, conversionRate: dbItem.conversion_rate },
+      });
       await StockTransactionsRepo.create({
         itemId: item.item_id, type: 'IN', quantity: item.quantity, stockBefore, stockAfter,
         challanId: id, reference: `Challan Cancelled: ${challan.challan_number}`,
@@ -227,26 +204,18 @@ const ChallanService = {
 
     const user = await AuthService.getCurrentUser();
 
-    // Reverse stock only if it was ACTIVE
+    // Remove the challan first: it takes its own OUT entries with it, so no separate IN entry is
+    // written (that would count the same goods twice in Total IN). If it was ACTIVE, the stock goes back.
+    await ChallansRepo.delete(id);
     if (challan.status === 'ACTIVE') {
-      for (const item of challan.items) {
+      for (const item of (challan.items || [])) {
         const dbItem = await ItemsRepo.getById(item.item_id);
-        if (dbItem) {
-          const stockBefore = dbItem.current_stock;
-          await ItemsRepo.adjustStock(item.item_id, item.quantity);
-          await ItemPriceTiersRepo.addStockTier(item.item_id, item.quantity, dbItem.unit_price, dbItem.currency, dbItem.conversion_rate);
-          const stockAfter = stockBefore + item.quantity;
-          
-          await StockTransactionsRepo.create({
-            itemId: item.item_id, type: 'IN', quantity: item.quantity, stockBefore, stockAfter,
-            reference: `Challan Deleted: ${challan.challan_number}`,
-            notes: `Stock reversed due to permanent deletion.`, createdBy: user?.id,
-          });
-        }
+        if (!dbItem) continue;
+        await StockService.move(item.item_id, item.quantity, {
+          price: { unitPrice: dbItem.unit_price, currency: dbItem.currency, conversionRate: dbItem.conversion_rate },
+        });
       }
     }
-
-    await ChallansRepo.delete(id);
     await AuditLogsRepo.create({ userId: user?.id, action: 'DELETE', entityType: 'challan', entityId: id, oldValue: { challanNumber: challan.challan_number } });
     return { success: true };
   },

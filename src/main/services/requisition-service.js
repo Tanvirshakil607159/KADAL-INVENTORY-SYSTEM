@@ -1,7 +1,7 @@
 const RequisitionsRepo = require('../database/repositories/requisitions');
 const ItemsRepo = require('../database/repositories/items');
 const StockTransactionsRepo = require('../database/repositories/stock-transactions');
-const ItemPriceTiersRepo = require('../database/repositories/item-price-tiers');
+const StockService = require('./stock-service');
 const AuditLogsRepo = require('../database/repositories/audit-logs');
 const SettingsRepo = require('../database/repositories/settings');
 const AuthService = require('./auth-service');
@@ -116,7 +116,14 @@ const RequisitionService = {
     if (!['PENDING'].includes(req.status)) throw new Error(`Cannot approve a requisition with status: ${req.status}`);
 
     const user = AuthService.getCurrentUser();
-    await RequisitionsRepo.updateStatus(id, 'APPROVED', user?.fullName || user?.full_name || 'Admin');
+    const approved = await RequisitionsRepo.updateStatusFrom(id, 'PENDING', 'APPROVED', user?.fullName || user?.full_name || 'Admin');
+    if (!approved) throw new Error('This requisition was already processed. Please refresh.');
+    // Approving accepts the requested quantities; record them so "Approved Qty" is not left at 0
+    for (const item of (req.items || [])) {
+      if (!(Number(item.approved_quantity) > 0)) {
+        await RequisitionsRepo.updateLineApprovedQty(item.id, item.requested_quantity);
+      }
+    }
 
     AuditLogsRepo.create({
       userId: user?.id, action: 'APPROVE', entityType: 'requisition', entityId: id,
@@ -185,26 +192,22 @@ const RequisitionService = {
       }
     }
 
+    // Take the requisition first, so a second click or another PC cannot fulfill it again.
+    // approved_by keeps the approver; who fulfilled it is in the audit log and stock history.
+    const claimed = await RequisitionsRepo.updateStatusFrom(id, req.status, 'FULFILLED');
+    if (!claimed) throw new Error('This requisition was already processed. Please refresh.');
+
     // Deduct stock with rollback on partial failure
     const completedDeductions = [];
     try {
       for (const item of fulfillItems) {
-        const freshItem = await ItemsRepo.getById(item.item_id);
-        if (freshItem.current_stock < item.fulfillQty) {
-          throw new Error(`Insufficient stock for "${freshItem.name}". Available: ${freshItem.current_stock}, Requested: ${item.fulfillQty}`);
-        }
-        const stockBefore = freshItem.current_stock;
-        const stockAfter = stockBefore - item.fulfillQty;
-        await ItemsRepo.updateStock(item.item_id, stockAfter);
-        await ItemPriceTiersRepo.deductStockFIFO(item.item_id, item.fulfillQty);
-        completedDeductions.push({ item, stockBefore, stockAfter });
+        const { stockBefore, stockAfter } = await StockService.move(item.item_id, -item.fulfillQty);
+        completedDeductions.push({ item, itemId: item.item_id, quantity: item.fulfillQty, stockBefore, stockAfter });
       }
     } catch (err) {
-      // Rollback any deductions already made
-      for (const { item, stockBefore } of completedDeductions) {
-        await ItemsRepo.updateStock(item.item_id, stockBefore);
-        await ItemPriceTiersRepo.syncItemToStock(item.item_id);
-      }
+      // Rollback any deductions already made, and make the requisition fulfillable again
+      await StockService.restore(completedDeductions);
+      await RequisitionsRepo.updateStatus(id, req.status);
       throw err;
     }
 
@@ -212,9 +215,6 @@ const RequisitionService = {
     for (const { item } of completedDeductions) {
       await RequisitionsRepo.updateItemIssuedQty(item.id, item.fulfillQty);
     }
-
-    // Update requisition status to FULFILLED
-    await RequisitionsRepo.updateStatus(id, 'FULFILLED', user?.fullName || user?.full_name || 'Store');
 
     // Log stock transactions
     for (const { item, stockBefore, stockAfter } of completedDeductions) {
@@ -254,10 +254,9 @@ const RequisitionService = {
         if (issued > 0) {
           const dbItem = await ItemsRepo.getById(item.item_id);
           if (dbItem) {
-            const stockBefore = dbItem.current_stock;
-            const stockAfter = stockBefore + issued;
-            await ItemsRepo.updateStock(item.item_id, stockAfter);
-            await ItemPriceTiersRepo.addStockTier(item.item_id, issued, dbItem.unit_price, dbItem.currency, dbItem.conversion_rate);
+            const { stockBefore, stockAfter } = await StockService.move(item.item_id, issued, {
+              price: { unitPrice: dbItem.unit_price, currency: dbItem.currency, conversionRate: dbItem.conversion_rate },
+            });
             await StockTransactionsRepo.create({
               itemId: item.item_id,
               type: 'IN',

@@ -5,6 +5,7 @@ import {
   Truck, Box, Package, Trash2, Printer, RefreshCw, Landmark, Eye,
   Download, CheckCircle, AlertCircle, Lock, ShieldCheck
 } from 'lucide-react';
+import { todayLocal } from '../../utils/localDate';
 
 export default function SubcontractGatePassBillTab({ mode = 'gate-pass', onDataChanged }) {
   const { addToast, showConfirm, user } = useStore();
@@ -29,7 +30,7 @@ export default function SubcontractGatePassBillTab({ mode = 'gate-pass', onDataC
   const [loadingRecon, setLoadingRecon] = useState(false);
   const [transferTarget, setTransferTarget] = useState(null);
   const [customBillNo, setCustomBillNo] = useState('');
-  const [customBillDate, setCustomBillDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [customBillDate, setCustomBillDate] = useState(() => todayLocal());
   const [transferring, setTransferring] = useState(false);
   const [previewBill, setPreviewBill] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -116,7 +117,7 @@ export default function SubcontractGatePassBillTab({ mode = 'gate-pass', onDataC
       return;
     }
     setTransferTarget(pi);
-    setCustomBillDate(new Date().toISOString().split('T')[0]);
+    setCustomBillDate(todayLocal());
     try {
       const res = await window.kadal.finance.getNextBillNumber(pi.applicant_name, { subcontract: true });
       const bNo = res?.success ? res.data : (typeof res === 'string' ? res : '');

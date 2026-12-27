@@ -6,7 +6,7 @@ const GLOBAL_KEYS = [
   'require_challan_approval', 'require_inventory_approval', 'require_gate_pass_approval',
   'allow_challan_to_issue', 'allow_inventory_to_produce', 'public_web_url', 'barcode_format',
   'requisition_prefix', 'require_requisition_approval', 'require_issue_approval', 'require_reissue_approval',
-  'require_pi_approval',
+  'require_pi_approval', 'issue_prefix', 'suggestion_blacklist',
 ];
 
 const SettingsRepo = {
@@ -40,16 +40,12 @@ const SettingsRepo = {
   },
 
   async set(key, value) {
-    this.setLocal(key, value);
-    
     if (isCloudEnabled() && GLOBAL_KEYS.includes(key)) {
-      try {
-        const { error } = await getSupabase().from('settings').upsert({ key, value, updated_at: new Date().toISOString() });
-        if (error) console.error('[SettingsRepo] Cloud update failed:', error.message);
-      } catch (e) {
-        console.error('[SettingsRepo] Cloud update failed:', e.message);
-      }
+      const { error } = await getSupabase().from('settings')
+        .upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+      if (error) throw new Error(`The setting "${key}" could not be saved to the cloud: ${error.message}`);
     }
+    this.setLocal(key, value);
   },
 
   setLocal(key, value) {
@@ -62,11 +58,13 @@ const SettingsRepo = {
   },
 
   async setBulk(settings) {
+    const newConnection = ['supabase_url', 'supabase_key'].some(key => key in settings && (settings[key] || '') !== (this.get(key) || ''));
     for (const [key, value] of Object.entries(settings)) {
       await this.set(key, value);
     }
-    if ('supabase_url' in settings || 'supabase_key' in settings) {
+    if (newConnection) {
       initSupabase();
+      try { require('../../services/cloud-sync-service').restart(); } catch (e) { console.error('[CloudSync] Restart failed:', e.message); }
       const AuthService = require('../../services/auth-service');
       AuthService.logout();
     }

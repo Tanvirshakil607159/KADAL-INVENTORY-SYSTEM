@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Package, Boxes, AlertTriangle, FileText, TrendingDown, CircleDollarSign, RotateCcw, Clock, ShieldAlert, Activity, RefreshCw, Truck } from 'lucide-react';
 import useStore from '../store/useStore';
 import { getVisibleNavItems } from '../utils/moduleNavigation';
+import useCloudRefresh from '../hooks/useCloudRefresh';
 
 const number = (value) => Number(value || 0).toLocaleString();
 const money = (value) => Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -34,6 +35,7 @@ export default function DashboardPage() {
   const now = new Date();
 
   useEffect(() => { loadStats(); }, []);
+  useCloudRefresh(['items', 'challans', 'gate_passes'], (options) => loadStats(options));
 
   const quickActions = useMemo(() => {
     const visible = getVisibleNavItems(user, {});
@@ -43,8 +45,8 @@ export default function DashboardPage() {
       .slice(0, 3);
   }, [user]);
 
-  const loadStats = async () => {
-    setLoading(true);
+  const loadStats = async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const res = await window.kadal.dashboard.getStats();

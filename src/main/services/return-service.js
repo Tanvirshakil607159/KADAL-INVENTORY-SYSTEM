@@ -1,7 +1,6 @@
 const ReturnsRepo = require('../database/repositories/returns');
 const IssuesRepo = require('../database/repositories/issues');
-const ItemsRepo = require('../database/repositories/items');
-const ItemPriceTiersRepo = require('../database/repositories/item-price-tiers');
+const StockService = require('./stock-service');
 const StockTransactionsRepo = require('../database/repositories/stock-transactions');
 const AuditLogsRepo = require('../database/repositories/audit-logs');
 const AuthService = require('./auth-service');
@@ -51,7 +50,8 @@ const ReturnService = {
     });
 
     // Update issue_items running totals and add stock back for good returns
-    for (const item of data.items) {
+    for (const rawItem of data.items) {
+      const item = { ...rawItem, returnedQuantity: Number(rawItem.returnedQuantity) || 0 };
       await IssuesRepo.updateIssueItemReturnQtys(item.issueItemId, {
         returnedQty: item.returnedQuantity || 0,
         damageQty: item.damageQuantity || 0,
@@ -61,11 +61,7 @@ const ReturnService = {
       // Only good returns go back to inventory stock
       if (item.returnedQuantity > 0) {
         const issueItem = await IssuesRepo.getIssueItemById(item.issueItemId);
-        const dbItem = await ItemsRepo.getById(issueItem.item_id);
-        const stockBefore = dbItem.current_stock;
-        const stockAfter = stockBefore + item.returnedQuantity;
-        await ItemsRepo.updateStock(issueItem.item_id, stockAfter);
-        await ItemPriceTiersRepo.syncItemToStock(issueItem.item_id);
+        const { stockBefore, stockAfter } = await StockService.move(issueItem.item_id, item.returnedQuantity);
         await StockTransactionsRepo.create({
           itemId: issueItem.item_id, type: 'IN', quantity: item.returnedQuantity,
           stockBefore, stockAfter,

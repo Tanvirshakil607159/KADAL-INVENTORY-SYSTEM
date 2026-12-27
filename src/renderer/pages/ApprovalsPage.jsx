@@ -2,6 +2,7 @@ import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import useStore from '../store/useStore';
 import PaginationBar from '../components/common/PaginationBar';
 import { Clock, CheckCircle, XCircle, ArrowUpDown, ArrowUp, ArrowDown, AlertCircle, Package, FileText, Search, UserCheck } from 'lucide-react';
+import useCloudRefresh from '../hooks/useCloudRefresh';
 
 const PAGE_SIZE = 50;
 
@@ -591,8 +592,8 @@ export default function ApprovalsPage() {
 
   const isAdmin = user?.roleName === 'Super Admin' || user?.roleName === 'Admin';
 
-  const load = async () => {
-    setLoading(true);
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     try {
       const [appRes, buyersRes, dvRes, catsRes, suppRes, unitsRes] = await Promise.all([
         window.kadal.approvals.getAll(),
@@ -613,6 +614,7 @@ export default function ApprovalsPage() {
   };
 
   useEffect(() => { load(); }, []);
+  useCloudRefresh(['approvals'], (options) => load(options));
 
   const visibleRequests = useMemo(() => {
     return sortedRequests.filter(r => r.type !== 'PENDING_ITEM'); // Hide from Admin Approvals (handled in Pending Items module)
@@ -653,9 +655,12 @@ export default function ApprovalsPage() {
 
   useEffect(() => {
     setCurrentPage(0);
-  }, [activeTab, requests, searchQuery, statusFilter, moduleFilter]);
+  }, [activeTab, searchQuery, statusFilter, moduleFilter]);
 
   const totalPages = Math.ceil(filteredRequests.length / PAGE_SIZE);
+  useEffect(() => {
+    if (currentPage > 0 && currentPage >= totalPages) setCurrentPage(Math.max(0, totalPages - 1));
+  }, [currentPage, totalPages]);
   const paginatedRequests = useMemo(() => {
     const start = currentPage * PAGE_SIZE;
     return filteredRequests.slice(start, start + PAGE_SIZE);
