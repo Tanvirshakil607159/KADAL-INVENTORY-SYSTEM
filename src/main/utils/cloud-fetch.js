@@ -20,6 +20,39 @@ async function fetchAllRows(queryBuilder, options = {}) {
   return rows;
 }
 
+/**
+ * Fetch all rows of a Supabase query in parallel using page 0's exact count.
+ * Falls back to sequential paging if count is unavailable.
+ */
+async function fetchAllParallel(queryFactory, pageSize = 1000) {
+  const first = await queryFactory(true).range(0, pageSize - 1);
+  if (first.error) throw first.error;
+  const rows = first.data || [];
+  if (rows.length < pageSize) return rows;
+  const total = first.count;
+  if (typeof total === 'number' && total > pageSize) {
+    const tasks = [];
+    for (let from = pageSize; from < total; from += pageSize) {
+      const to = Math.min(from + pageSize, total) - 1;
+      tasks.push(queryFactory(false).range(from, to));
+    }
+    const rest = await Promise.all(tasks);
+    for (const r of rest) {
+      if (r.error) throw r.error;
+      if (r.data) rows.push(...r.data);
+    }
+    return rows;
+  }
+  for (let from = pageSize; ; from += pageSize) {
+    const { data, error } = await queryFactory(false).range(from, from + pageSize - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return rows;
+}
+
 /** PostgREST `.or()` splits on commas and brackets; quoting the value keeps user text in one piece. */
 function orValue(text) {
   return `"${String(text).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -30,4 +63,4 @@ function escapeLike(text) {
   return String(text).replace(/[\\%_]/g, c => `\\${c}`);
 }
 
-module.exports = { fetchAllRows, orValue, escapeLike };
+module.exports = { fetchAllRows, fetchAllParallel, orValue, escapeLike };

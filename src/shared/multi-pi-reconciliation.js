@@ -118,61 +118,50 @@ async function fetchOptionalRows(queryFactory) {
   }
 }
 
-async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
-  if (!supabase || !challansInput) return challansInput;
+async function fetchAllParallelRows(queryFactory, pageSize = 1000) {
+  const first = await queryFactory(true).range(0, pageSize - 1);
+  if (first.error) throw first.error;
+  const rows = first.data || [];
+  if (rows.length < pageSize) return rows;
+  const total = first.count;
+  if (typeof total === 'number' && total > pageSize) {
+    const tasks = [];
+    for (let from = pageSize; from < total; from += pageSize) {
+      tasks.push(queryFactory(false).range(from, Math.min(from + pageSize, total) - 1));
+    }
+    const rest = await Promise.all(tasks);
+    for (const r of rest) {
+      if (r.error) throw r.error;
+      if (r.data) rows.push(...r.data);
+    }
+    return rows;
+  }
+  for (let from = pageSize; ; from += pageSize) {
+    const { data, error } = await queryFactory(false).range(from, from + pageSize - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return rows;
+}
+
+function enrichChallansFromLookup(challansInput, allPis = [], piItemRows = []) {
+  if (!challansInput) return challansInput;
   const isSingle = !Array.isArray(challansInput);
   const list = isSingle ? [challansInput] : challansInput;
   if (list.length === 0) return challansInput;
 
-  const piItemIds = new Set();
-  const unlinkedItemIds = new Set();
-
-  for (const ch of list) {
-    const cis = ch.items || ch.challan_items || [];
-    for (const ci of cis) {
-      if (ci.pi_item_id) piItemIds.add(Number(ci.pi_item_id));
-      else if (ci.item_id) unlinkedItemIds.add(Number(ci.item_id));
-    }
-  }
-
-  const allPis = await fetchOptionalRows(() => supabase
-    .from('proforma_invoices')
-    .select('id, pi_number, status')
-    .neq('status', 'CANCELLED')
-    .order('id'));
   const piById = new Map((allPis || []).map((p) => [Number(p.id), p]));
-
   const piItemById = new Map();
-  if (piItemIds.size > 0) {
-    const ids = Array.from(piItemIds);
-    for (let i = 0; i < ids.length; i += 400) {
-      const chunk = ids.slice(i, i + 400);
-      const rows = await fetchOptionalRows(() => supabase
-        .from('proforma_invoice_items')
-        .select('id, pi_id, item_id')
-        .in('id', chunk)
-        .order('id'));
-      for (const r of rows || []) piItemById.set(Number(r.id), r);
-    }
-  }
-
   const piItemsByInvItem = new Map();
-  if (unlinkedItemIds.size > 0) {
-    const ids = Array.from(unlinkedItemIds);
-    for (let i = 0; i < ids.length; i += 400) {
-      const chunk = ids.slice(i, i + 400);
-      const rows = await fetchOptionalRows(() => supabase
-        .from('proforma_invoice_items')
-        .select('id, pi_id, item_id')
-        .in('item_id', chunk)
-        .order('id'));
-      for (const r of rows || []) {
-        if (!piById.has(Number(r.pi_id))) continue;
-        const key = Number(r.item_id);
-        if (!piItemsByInvItem.has(key)) piItemsByInvItem.set(key, []);
-        piItemsByInvItem.get(key).push(r);
-      }
-    }
+
+  for (const r of piItemRows || []) {
+    piItemById.set(Number(r.id), r);
+    if (!piById.has(Number(r.pi_id)) || !r.item_id) continue;
+    const key = Number(r.item_id);
+    if (!piItemsByInvItem.has(key)) piItemsByInvItem.set(key, []);
+    piItemsByInvItem.get(key).push(r);
   }
 
   for (const ch of list) {
@@ -233,6 +222,63 @@ async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
   }
 
   return isSingle ? list[0] : list;
+}
+
+async function enrichChallansWithMultiPiCloud(supabase, challansInput) {
+  if (!supabase || !challansInput) return challansInput;
+  const isSingle = !Array.isArray(challansInput);
+  const list = isSingle ? [challansInput] : challansInput;
+  if (list.length === 0) return challansInput;
+
+  const piItemIds = new Set();
+  const unlinkedItemIds = new Set();
+
+  for (const ch of list) {
+    const cis = ch.items || ch.challan_items || [];
+    for (const ci of cis) {
+      if (ci.pi_item_id) piItemIds.add(Number(ci.pi_item_id));
+      else if (ci.item_id) unlinkedItemIds.add(Number(ci.item_id));
+    }
+  }
+
+  const allPisPromise = fetchOptionalRows(() => supabase
+    .from('proforma_invoices')
+    .select('id, pi_number, status')
+    .neq('status', 'CANCELLED')
+    .order('id'));
+
+  let piItemRowsPromise;
+  if (piItemIds.size + unlinkedItemIds.size > 400) {
+    piItemRowsPromise = fetchAllParallelRows((withCount) => supabase
+      .from('proforma_invoice_items')
+      .select('id, pi_id, item_id', withCount ? { count: 'exact' } : undefined)
+      .order('id')).catch((err) => {
+        console.warn('[MultiPi] Could not read PI items:', err?.message);
+        return [];
+      });
+  } else {
+    const tasks = [];
+    if (piItemIds.size > 0) {
+      const ids = Array.from(piItemIds);
+      tasks.push(fetchOptionalRows(() => supabase
+        .from('proforma_invoice_items')
+        .select('id, pi_id, item_id')
+        .in('id', ids)
+        .order('id')));
+    }
+    if (unlinkedItemIds.size > 0) {
+      const ids = Array.from(unlinkedItemIds);
+      tasks.push(fetchOptionalRows(() => supabase
+        .from('proforma_invoice_items')
+        .select('id, pi_id, item_id')
+        .in('item_id', ids)
+        .order('id')));
+    }
+    piItemRowsPromise = Promise.all(tasks).then((parts) => parts.flat());
+  }
+
+  const [allPis, piItemRows] = await Promise.all([allPisPromise, piItemRowsPromise]);
+  return enrichChallansFromLookup(challansInput, allPis, piItemRows);
 }
 
 async function resolveMultiPiForItemsCloud(supabase, items = [], explicitPiId = null) {
@@ -424,6 +470,7 @@ module.exports = {
   matchChallanItemToPiLine,
   computePiFulfillment,
   fetchCandidateChallanItemsForPisCloud,
+  enrichChallansFromLookup,
   enrichChallansWithMultiPiCloud,
   resolveMultiPiForItemsCloud,
   getAffectedPiIdsForChallanCloud,

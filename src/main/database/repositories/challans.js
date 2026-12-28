@@ -1,6 +1,6 @@
 const { dbPrepare, dbTransaction, getSupabase, isCloudEnabled } = require('../connection');
 const { dayStartIso, dayEndIso, dayStartSql, dayEndSql, inLocalRange } = require('../../utils/date-range');
-const { fetchAllRows } = require('../../utils/cloud-fetch');
+const { fetchAllRows, fetchAllParallel } = require('../../utils/cloud-fetch');
 const {
   isSubcontractChallan,
   encodeSubcontractText,
@@ -8,6 +8,7 @@ const {
   matchesScope,
 } = require('../../../shared/subcontract-utils');
 const {
+  enrichChallansFromLookup,
   enrichChallansWithMultiPiCloud,
   resolveMultiPiForItemsCloud,
   getAffectedPiIdsForChallanCloud,
@@ -124,20 +125,117 @@ const ChallansRepo = {
   async getAll(filters = {}) {
     if (isCloudEnabled()) {
       const supabase = getSupabase();
-      let query = supabase.from('challans').select(`
+      const challanSelect = `
         *,
         users!challans_created_by_fkey (full_name),
         challan_items (id, item_id, pi_item_id, quantity, received_quantity, items (name, buyer_name, style_name, order_number, purchase_no))
-      `).order('challan_date', { ascending: false });
+      `;
+      let data = [];
 
-      if (filters.status) query = query.eq('status', filters.status);
-      if (filters.receivedStatus) query = query.eq('received_status', filters.receivedStatus);
-      if (filters.dateFrom) query = query.gte('challan_date', dayStartIso(filters.dateFrom));
-      if (filters.dateTo) query = query.lte('challan_date', dayEndIso(filters.dateTo));
+      if (filters.onlyWithPi && !filters.limit) {
+        // Superfast parallel path: fetch only PI-linked challans (~1s vs ~16s)
+        const applyChallanFilters = (q) => {
+          let out = q;
+          if (filters.status) out = out.eq('status', filters.status);
+          if (filters.receivedStatus) out = out.eq('received_status', filters.receivedStatus);
+          if (filters.dateFrom) out = out.gte('challan_date', dayStartIso(filters.dateFrom));
+          if (filters.dateTo) out = out.lte('challan_date', dayEndIso(filters.dateTo));
+          return out;
+        };
+        const applyJoinedChallanFilters = (q) => {
+          let out = q;
+          if (filters.status) out = out.eq('challans.status', filters.status);
+          if (filters.receivedStatus) out = out.eq('challans.received_status', filters.receivedStatus);
+          if (filters.dateFrom) out = out.gte('challans.challan_date', dayStartIso(filters.dateFrom));
+          if (filters.dateTo) out = out.lte('challans.challan_date', dayEndIso(filters.dateTo));
+          return out;
+        };
 
-      const data = await fetchAllRows(query, { limit: filters.limit });
+        const [pisRes, allPiItems, hdrCh, nullHdrCis] = await Promise.all([
+          supabase.from('proforma_invoices').select('id, pi_number, status, challan_ids').neq('status', 'CANCELLED'),
+          fetchAllParallel((withCount) =>
+            supabase.from('proforma_invoice_items').select('id, pi_id, item_id', withCount ? { count: 'exact' } : undefined).order('id')
+          ),
+          fetchAllParallel((withCount) =>
+            applyChallanFilters(
+              supabase.from('challans').select(challanSelect, withCount ? { count: 'exact' } : undefined).not('pi_id', 'is', null)
+            ).order('challan_date', { ascending: false }).order('id', { ascending: false })
+          ),
+          fetchAllParallel((withCount) =>
+            applyJoinedChallanFilters(
+              supabase.from('challan_items')
+                .select('challan_id, item_id, pi_item_id, challans!inner(id, pi_id, status, received_status, challan_date)', withCount ? { count: 'exact' } : undefined)
+                .is('challans.pi_id', null)
+            ).order('id')
+          ),
+        ]);
 
-      await enrichChallansWithMultiPiCloud(supabase, data || []);
+        const activePis = pisRes.data || [];
+        const activePiIds = new Set(activePis.map(p => Number(p.id)));
+        const activePiItemIds = new Set();
+        const piItemsByInvItem = new Map();
+        for (const r of allPiItems) {
+          if (!activePiIds.has(Number(r.pi_id))) continue;
+          activePiItemIds.add(Number(r.id));
+          if (!r.item_id) continue;
+          const k = Number(r.item_id);
+          if (!piItemsByInvItem.has(k)) piItemsByInvItem.set(k, []);
+          piItemsByInvItem.get(k).push(r);
+        }
+
+        const hdrSet = new Set(hdrCh.map(c => Number(c.id)));
+        const extraIds = new Set();
+        for (const p of activePis) {
+          if (Array.isArray(p.challan_ids)) {
+            for (const cid of p.challan_ids) {
+              const n = Number(cid);
+              if (n && !hdrSet.has(n)) extraIds.add(n);
+            }
+          }
+        }
+        for (const r of nullHdrCis) {
+          const cid = Number(r.challan_id);
+          if (hdrSet.has(cid)) continue;
+          if (r.pi_item_id && activePiItemIds.has(Number(r.pi_item_id))) extraIds.add(cid);
+          else if (!r.pi_item_id && r.item_id && piItemsByInvItem.get(Number(r.item_id))?.length === 1) extraIds.add(cid);
+        }
+
+        let extraCh = [];
+        if (extraIds.size > 0) {
+          const idList = Array.from(extraIds);
+          const chunks = [];
+          for (let i = 0; i < idList.length; i += 200) {
+            chunks.push(
+              applyChallanFilters(
+                supabase.from('challans').select(challanSelect).in('id', idList.slice(i, i + 200))
+              )
+            );
+          }
+          const resList = await Promise.all(chunks);
+          for (const res of resList) {
+            if (res.error) throw res.error;
+            if (res.data) extraCh.push(...res.data);
+          }
+        }
+
+        const mergedMap = new Map();
+        for (const c of [...hdrCh, ...extraCh]) mergedMap.set(Number(c.id), c);
+        data = Array.from(mergedMap.values()).sort((a, b) => {
+          const diff = new Date(b.challan_date || 0) - new Date(a.challan_date || 0);
+          return diff !== 0 ? diff : Number(b.id) - Number(a.id);
+        });
+        enrichChallansFromLookup(data, activePis, allPiItems);
+      } else {
+        let query = supabase.from('challans').select(challanSelect).order('challan_date', { ascending: false });
+
+        if (filters.status) query = query.eq('status', filters.status);
+        if (filters.receivedStatus) query = query.eq('received_status', filters.receivedStatus);
+        if (filters.dateFrom) query = query.gte('challan_date', dayStartIso(filters.dateFrom));
+        if (filters.dateTo) query = query.lte('challan_date', dayEndIso(filters.dateTo));
+
+        data = await fetchAllRows(query, { limit: filters.limit });
+        await enrichChallansWithMultiPiCloud(supabase, data || []);
+      }
 
       let result = (data || []).map(c => {
         const ci = c.challan_items || [];

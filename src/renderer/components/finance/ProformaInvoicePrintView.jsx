@@ -423,11 +423,12 @@ function ProformaInvoicePrintViewContent({
           display: 'flex', 
           alignItems: 'center',
           gap: 10,
-          background: 'var(--card-bg, #ffffff)',
+          background: 'var(--card-solid, #ffffff)',
+          color: 'var(--text-primary, #1e293b)',
           padding: '8px 14px',
           borderRadius: 8,
           boxShadow: '0 4px 16px rgba(0,0,0,0.25)',
-          border: '1px solid var(--border-color, #cbd5e1)'
+          border: '1px solid var(--line-strong, #cbd5e1)'
         }}>
           {pages.length > 1 && (
             <div className="pi-toolbar-page-nav" style={{
@@ -436,9 +437,9 @@ function ProformaInvoicePrintViewContent({
               gap: 6,
               marginRight: 4,
               paddingRight: 10,
-              borderRight: '1px solid var(--border-color, #cbd5e1)'
+              borderRight: '1px solid var(--line-strong, #cbd5e1)'
             }}>
-              <span style={{ fontSize: 12, fontWeight: 700, color: '#334155' }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary, #334155)' }}>
                 {pages.length} Pages:
               </span>
               <div style={{ display: 'flex', gap: 4 }}>
@@ -501,8 +502,15 @@ function ProformaInvoicePrintViewContent({
             </button>
           )}
           {onClose && (
-            <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose} title="Close Preview">
-              <X size={18} />
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              onClick={onClose}
+              title="Close Preview"
+              aria-label="Close Preview"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            >
+              <X size={15} /> Close
             </button>
           )}
         </div>

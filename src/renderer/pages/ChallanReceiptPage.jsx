@@ -118,7 +118,6 @@ export default function ChallanReceiptPage() {
       const filters = { status: 'ACTIVE', onlyWithPi: true, includeSubcontract: true };
       if (dateFrom) filters.dateFrom = dateFrom;
       if (dateTo) filters.dateTo = dateTo;
-      if (search.trim()) filters.search = search.trim();
 
       const res = await window.kadal.challans.getAll(filters);
       let data = res?.success ? res.data : (Array.isArray(res) ? res : []);
@@ -137,23 +136,42 @@ export default function ChallanReceiptPage() {
     } finally {
       setLoading(false);
     }
-  }, [dateFrom, dateTo, search, addToast]);
+  }, [dateFrom, dateTo, addToast]);
 
   useEffect(() => {
     loadChallans();
   }, [loadChallans]);
 
-  // Filtered by status tab (Strictly PI-linked only)
+  // Filtered instantaneously in memory by status tab + search (Strictly PI-linked only)
   const filteredChallans = useMemo(() => {
+    const s = search.trim().toLowerCase();
     return challans.filter(c => {
       if (c.pi_id == null && !(Array.isArray(c.pi_ids) && c.pi_ids.length > 0)) return false;
       const recStatus = (c.received_status || 'PENDING').toUpperCase();
-      if (statusTab === 'PENDING') return recStatus === 'PENDING';
-      if (statusTab === 'RECEIVED') return recStatus === 'RECEIVED';
-      if (statusTab === 'PARTIAL') return recStatus === 'PARTIAL';
-      return true; // 'ALL'
+      if (statusTab === 'PENDING' && recStatus !== 'PENDING') return false;
+      if (statusTab === 'RECEIVED' && recStatus !== 'RECEIVED') return false;
+      if (statusTab === 'PARTIAL' && recStatus !== 'PARTIAL') return false;
+      if (!s) return true;
+      const ci = c.challan_items || [];
+      return (
+        c.challan_number?.toLowerCase().includes(s) ||
+        c.receiver_name?.toLowerCase().includes(s) ||
+        c.truck_number?.toLowerCase().includes(s) ||
+        c.pi_numbers_label?.toLowerCase().includes(s) ||
+        c.pi_number?.toLowerCase().includes(s) ||
+        c.item_names?.toLowerCase().includes(s) ||
+        c.style_names?.toLowerCase().includes(s) ||
+        c.order_numbers?.toLowerCase().includes(s) ||
+        c.purchase_nos?.toLowerCase().includes(s) ||
+        ci.some(item =>
+          item.items?.name?.toLowerCase().includes(s) ||
+          item.items?.style_name?.toLowerCase().includes(s) ||
+          item.items?.order_number?.toLowerCase().includes(s) ||
+          item.items?.purchase_no?.toLowerCase().includes(s)
+        )
+      );
     });
-  }, [challans, statusTab]);
+  }, [challans, statusTab, search]);
 
   // Statistics (PI-linked only)
   const stats = useMemo(() => {
